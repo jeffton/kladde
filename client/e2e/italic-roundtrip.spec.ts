@@ -1,0 +1,64 @@
+import { expect, test } from "@playwright/test";
+import { createNote, editor, loginIfNeeded } from "./helpers/editor-list-helpers";
+
+test("italic text containing a bold quotation survives reload and another edit", async ({
+  page,
+}) => {
+  await loginIfNeeded(page);
+  await createNote(page, "Italic");
+  const title = await page.locator(".note-title-input").inputValue();
+  await expect(page.getByText(title, { exact: true })).toBeVisible();
+
+  const ed = editor(page);
+  await ed.click();
+  await page.keyboard.press("ControlOrMeta+i");
+  await page.keyboard.insertText("Intro ");
+  await page.keyboard.press("ControlOrMeta+b");
+  await page.keyboard.insertText("“quote”");
+  await page.keyboard.press("ControlOrMeta+b");
+  await page.keyboard.insertText(", slut.");
+
+  const stored = () =>
+    page.evaluate(async (title) => {
+      const response = await fetch(`/client-api/notes/${encodeURIComponent(title)}`);
+      return (await response.json()).content;
+    }, title);
+
+  const markdown = "*Intro **“quote”**, slut.*";
+  await expect.poll(stored).toBe(markdown);
+  await page.reload();
+  const paragraph = ed.locator("p").first();
+  await expect(paragraph).toHaveText("Intro “quote”, slut.");
+  await expect(paragraph.locator("em")).toHaveText(["Intro", "“quote”", ", slut."]);
+  await expect(paragraph.locator("strong em")).toHaveText("“quote”");
+
+  await paragraph.click();
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.insertText(" igen");
+  await expect.poll(stored).toBe("*Intro **“quote”**, slut igen.*");
+});
+
+test("Markdown mode keeps nested emphasis separate from escaped stars and code", async ({
+  page,
+}) => {
+  await loginIfNeeded(page);
+  await createNote(page, "Emphasis");
+  const toggle = page.getByTitle("Toggle between markdown and WYSIWYG");
+  await toggle.click();
+  const markdown = [
+    "- [ ] _Intro __“bold”__, end._",
+    "",
+    "\\*literal\\* and `*code*` and ***both***",
+  ].join("\n");
+  await page.locator(".plain-wrap textarea").fill(markdown);
+  await toggle.click();
+
+  const ed = editor(page);
+  await expect(ed.locator("li em")).toHaveText(["Intro", "“bold”", ", end."]);
+  await expect(ed.locator("strong")).toHaveText(["“bold”", "both"]);
+  await expect(ed.locator("code")).toHaveText("*code*");
+  await expect(ed.locator("p").last()).toHaveText("*literal* and *code* and both");
+  await toggle.click();
+  await expect(page.locator(".plain-wrap textarea")).toHaveValue(markdown);
+});

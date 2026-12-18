@@ -36,6 +36,7 @@
     "@tiptap/vue-3": "3.35.2",
     "@vue/devtools-api": "^8.2.1",
     "idb": "^8.0.4",
+    "marked": "17.0.6",
     "pinia": "^4.1.0",
     "vue": "^3.5.47",
     "vue-router": "^5.7.1"

@@ -13,6 +13,25 @@ import Strike from "@tiptap/extension-strike";
 import Paragraph from "@tiptap/extension-paragraph";
 import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
 import { Markdown } from "@tiptap/markdown";
+import { Hooks } from "marked";
+
+const pairedStars = /\s(\*{1,2})(?![\s*])[^*]+\1(?=(?![*~])[\p{P}\p{S}])/gu;
+const pairedUnderscores = /\s(_{1,2})(?![\s_])[^_]+\1(?=(?![_~])[\p{P}\p{S}])/gu;
+
+function maskClosingPunctuation(span: string, marker: string) {
+  const body = span.slice(0, -marker.length);
+  return body.replace(/(?![*_~])(?:\p{P}|\p{S})$/u, (char) => "x".repeat(char.length)) + marker;
+}
+
+class EmphasisHooks extends Hooks {
+  override emStrongMask(source: string) {
+    // In *intro **“quote”**, end*, Marked checks the inner ** against the outer *.
+    // Mark the paired closer as right-flanking only, without touching the actual Markdown.
+    return source
+      .replace(pairedStars, maskClosingPunctuation)
+      .replace(pairedUnderscores, maskClosingPunctuation);
+  }
+}
 
 // Preserve empty paragraphs through markdown round-trip using a literal nbsp.
 const NBSP = "\u00A0";
@@ -159,7 +178,7 @@ export function createEditorExtensions() {
       linkOnPaste: true,
       HTMLAttributes: { rel: "noopener noreferrer nofollow", target: "_blank" },
     }),
-    Markdown.configure(),
+    Markdown.configure({ markedOptions: { hooks: new EmphasisHooks() } }),
   ];
 }
 

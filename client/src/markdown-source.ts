@@ -76,7 +76,7 @@ export function readableMarkdown(source: string, manager: MarkdownManager): stri
   const normalized = source.replace(/\r\n?/g, "\n");
   const marked = manager.instance;
   // Tiptap adds lexer-only tokens (e.g. taskList) that Marked's HTML parser cannot render.
-  const options = marked.getDefaults();
+  const options = { ...marked.getDefaults(), hooks: marked.defaults.hooks };
   const lex = (text: string) => new marked.Lexer(options).lex(text);
   const render = (tokens: ReturnType<typeof lex>) => marked.Parser.parse(tokens, options);
   const tokens = lex(normalized);
