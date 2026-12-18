@@ -15,42 +15,49 @@ import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table
 import { Markdown } from "@tiptap/markdown";
 import { Tokenizer } from "marked";
 
-function maskNestedEmphasis(mask: string, marker: string) {
+function nestedEmphasisMask(mask: string, marker: string) {
   const runs = mask.matchAll(marker === "*" ? /\*+/g : /_+/g);
   const first = runs.next().value;
-  if (!first || first.index !== 0 || first[0].length > 2) return mask;
+  if (!first || first.index !== 0 || first[0].length > 2) return;
   const outer = first[0];
 
   let start = outer.length;
   let result = outer;
   let opening = true;
   for (const { 0: run, index } of runs) {
-    if (run === outer) return opening && start > outer.length ? result + mask.slice(start) : mask;
-    if (run.length + outer.length !== 3) return mask;
-
     const before = mask.slice(start, index);
-    const after = mask.slice(index + run.length, index + run.length + 2);
+    const after = mask.slice(index + run.length);
+    const canClose = !/\s$/.test(before) && /^(?!~)(?:[\s\p{P}\p{S}]|$)/u.test(after);
+    if (run === outer) {
+      if (opening && start > outer.length && canClose) return result + before + run;
+      return;
+    }
+    if (run.length + outer.length !== 3) return;
     if (opening) {
-      if (!/(?:\s|\p{P}|\p{S})$/u.test(before) || /^\s/.test(after)) return mask;
-    } else if (/\s$/.test(before) || !/^[\s\p{P}\p{S}]/u.test(after)) {
-      return mask;
+      if (!/(?:\s|\p{P}|\p{S})$/u.test(before) || /^\s/.test(after)) return;
+    } else if (!canClose) {
+      return;
     }
 
     result += before + "x".repeat(run.length);
     start = index + run.length;
     opening = !opening;
   }
-  return mask;
 }
 
 class EmphasisTokenizer extends Tokenizer {
   override emStrong(src: string, maskedSrc: string, prevChar = "") {
-    // In *intro **“quote”**, end*, Marked checks the inner ** against the outer *.
-    // Hide complete nested pairs only while locating the matching outer delimiter.
-    if ((src[0] === "*" || src[0] === "_") && src[0] !== prevChar) {
-      maskedSrc = maskNestedEmphasis(maskedSrc.slice(-src.length), src[0]);
+    const token = super.emStrong(src, maskedSrc, prevChar);
+    const offset = maskedSrc.length - src.length;
+    const marker = src[0];
+    if (token || (marker !== "*" && marker !== "_") || marker === maskedSrc[offset - 1]) {
+      return token;
     }
-    return super.emStrong(src, maskedSrc, prevChar);
+
+    // Marked can leave *intro **“quote”**, end* unmatched by checking ** against *.
+    // Hide the nested delimiters only in the mask used to locate the exact outer pair.
+    const mask = nestedEmphasisMask(maskedSrc.slice(offset), marker);
+    if (mask) return super.emStrong(src.slice(0, mask.length), mask, prevChar);
   }
 }
 

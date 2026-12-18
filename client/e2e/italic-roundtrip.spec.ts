@@ -53,6 +53,10 @@ test("Markdown mode keeps nested emphasis separate from escaped stars and code",
     "**~~a *b!*\\_~~*\\_***",
     "",
     "\\*literal\\* and `*code*` and ***both***",
+    "",
+    "Footnote (*) **Important!**; *see below**",
+    "",
+    "**a***_ **!**.*",
   ].join("\n");
   await page.locator(".plain-wrap textarea").fill(markdown);
   await toggle.click();
@@ -61,9 +65,13 @@ test("Markdown mode keeps nested emphasis separate from escaped stars and code",
   const tasks = ed.locator("li");
   await expect(tasks.first().locator("em")).toHaveText(["Intro", "“bold”", ", end."]);
   await expect(tasks.last().locator("em")).toHaveText(["Intro (", "quote!", "), slut."]);
-  await expect(ed.locator("strong")).toHaveText(["“bold”", "quote!", "a b!__", "both"]);
+  const paragraphs = ed.locator(":scope > p");
+  await expect(paragraphs.first().locator("strong")).toHaveText("a b!__");
+  await expect(paragraphs.nth(1)).toHaveText("*literal* and *code* and both");
+  await expect(paragraphs.nth(1).locator("strong em")).toHaveText("both");
   await expect(ed.locator("code")).toHaveText("*code*");
-  await expect(ed.locator("p").last()).toHaveText("*literal* and *code* and both");
+  await expect(paragraphs.nth(2)).toHaveText("Footnote (*) Important!; see below*");
+  await expect(paragraphs.last()).toHaveText("a*_ !.*");
   await toggle.click();
   await expect(page.locator(".plain-wrap textarea")).toHaveValue(markdown);
 });
