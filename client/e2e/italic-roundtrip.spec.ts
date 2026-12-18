@@ -48,6 +48,9 @@ test("Markdown mode keeps nested emphasis separate from escaped stars and code",
   await toggle.click();
   const markdown = [
     "- [ ] _Intro __“bold”__, end._",
+    "- [ ] *Intro (**quote!**), slut.*",
+    "",
+    "**~~a *b!*\\_~~*\\_***",
     "",
     "\\*literal\\* and `*code*` and ***both***",
   ].join("\n");
@@ -55,8 +58,10 @@ test("Markdown mode keeps nested emphasis separate from escaped stars and code",
   await toggle.click();
 
   const ed = editor(page);
-  await expect(ed.locator("li em")).toHaveText(["Intro", "“bold”", ", end."]);
-  await expect(ed.locator("strong")).toHaveText(["“bold”", "both"]);
+  const tasks = ed.locator("li");
+  await expect(tasks.first().locator("em")).toHaveText(["Intro", "“bold”", ", end."]);
+  await expect(tasks.last().locator("em")).toHaveText(["Intro (", "quote!", "), slut."]);
+  await expect(ed.locator("strong")).toHaveText(["“bold”", "quote!", "a b!__", "both"]);
   await expect(ed.locator("code")).toHaveText("*code*");
   await expect(ed.locator("p").last()).toHaveText("*literal* and *code* and both");
   await toggle.click();

@@ -13,23 +13,44 @@ import Strike from "@tiptap/extension-strike";
 import Paragraph from "@tiptap/extension-paragraph";
 import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
 import { Markdown } from "@tiptap/markdown";
-import { Hooks } from "marked";
+import { Tokenizer } from "marked";
 
-const pairedStars = /\s(\*{1,2})(?![\s*])[^*]+\1(?=(?![*~])[\p{P}\p{S}])/gu;
-const pairedUnderscores = /\s(_{1,2})(?![\s_])[^_]+\1(?=(?![_~])[\p{P}\p{S}])/gu;
+function maskNestedEmphasis(mask: string, marker: string) {
+  const runs = mask.matchAll(marker === "*" ? /\*+/g : /_+/g);
+  const first = runs.next().value;
+  if (!first || first.index !== 0 || first[0].length > 2) return mask;
+  const outer = first[0];
 
-function maskClosingPunctuation(span: string, marker: string) {
-  const body = span.slice(0, -marker.length);
-  return body.replace(/(?![*_~])(?:\p{P}|\p{S})$/u, (char) => "x".repeat(char.length)) + marker;
+  let start = outer.length;
+  let result = outer;
+  let opening = true;
+  for (const { 0: run, index } of runs) {
+    if (run === outer) return opening && start > outer.length ? result + mask.slice(start) : mask;
+    if (run.length + outer.length !== 3) return mask;
+
+    const before = mask.slice(start, index);
+    const after = mask.slice(index + run.length, index + run.length + 2);
+    if (opening) {
+      if (!/(?:\s|\p{P}|\p{S})$/u.test(before) || /^\s/.test(after)) return mask;
+    } else if (/\s$/.test(before) || !/^[\s\p{P}\p{S}]/u.test(after)) {
+      return mask;
+    }
+
+    result += before + "x".repeat(run.length);
+    start = index + run.length;
+    opening = !opening;
+  }
+  return mask;
 }
 
-class EmphasisHooks extends Hooks {
-  override emStrongMask(source: string) {
+class EmphasisTokenizer extends Tokenizer {
+  override emStrong(src: string, maskedSrc: string, prevChar = "") {
     // In *intro **“quote”**, end*, Marked checks the inner ** against the outer *.
-    // Mark the paired closer as right-flanking only, without touching the actual Markdown.
-    return source
-      .replace(pairedStars, maskClosingPunctuation)
-      .replace(pairedUnderscores, maskClosingPunctuation);
+    // Hide complete nested pairs only while locating the matching outer delimiter.
+    if ((src[0] === "*" || src[0] === "_") && src[0] !== prevChar) {
+      maskedSrc = maskNestedEmphasis(maskedSrc.slice(-src.length), src[0]);
+    }
+    return super.emStrong(src, maskedSrc, prevChar);
   }
 }
 
@@ -178,7 +199,7 @@ export function createEditorExtensions() {
       linkOnPaste: true,
       HTMLAttributes: { rel: "noopener noreferrer nofollow", target: "_blank" },
     }),
-    Markdown.configure({ markedOptions: { hooks: new EmphasisHooks() } }),
+    Markdown.configure({ markedOptions: { tokenizer: new EmphasisTokenizer() } }),
   ];
 }
 
