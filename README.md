@@ -70,7 +70,7 @@ corepack pnpm run test:e2e
 
 `pnpm run check` runs Vite+ formatting and lint checks, then `vue-tsc --noEmit` for TypeScript and Vue scripts/templates. `pnpm run typecheck` runs only the typecheck. Strict template checking validates component props, events and template bindings; Oxlint keeps type-aware lint rules but leaves compiler diagnostics to `vue-tsc`.
 
-The checker uses stable `vue-tsc` 3.3.14 with TypeScript 6.0.3. TypeScript 7 requires a separate native-compiler bridge and is not used by this checker.
+The checker pairs stable `vue-tsc` with TypeScript 6. TypeScript 7 requires direct support from the stable Vue toolchain.
 
 Dependency lifecycle scripts are disabled during installation. The Playwright suite runs separately from `pnpm run check` because it needs a browser plus the Go backend.
 
