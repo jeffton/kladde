@@ -224,15 +224,9 @@ curl -X PUT \
   http://127.0.0.1:8080/api/move
 ```
 
-### Checklist clients
+Add `?page=0` to the note list or a note request for compact JSON: `rows`, `offset`, `count`, `pages` and `revision`. Pages are zero-based. The index lists `[href, title, collection, starred]` in web order. Note rows are Markdown lines split on LF.
 
-Use `addapikey --checklist` instead of `--readonly` for a device that reads notes and checks tasks. This key works only at `POST /api/checklist` with the same bearer header and a JSON body. Agent keys are not accepted here.
-
-- `{}`: rows of `[id, title, collection, starred]`, pinned first, newest first within each group.
-- `{"id":"…"}`: a content version and rows of `[kind, text, position]`. Only `todo` and `done` rows are editable.
-- `{"id":"…","version":"…","position":42,"checked":true}`: set a checkbox and receive the new version. A stale version returns 409. Reload before asking the user to check again.
-
-Read responses include `count`, `offset` and `pages`. To read more, pass the zero-based `page` and, for a note, the returned `version`. IDs, versions and positions are server-issued values.
+PATCH accepts `{"find":"old","replace":"new"}`. Add a one-based `line` to restrict the search to that line and a `revision` to reject stale edits. A mismatch returns 409. Clients without PATCH can send the same request as POST.
 
 ## Deploy (production)
 

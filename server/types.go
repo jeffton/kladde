@@ -47,7 +47,6 @@ type APIKeyRecord struct {
 	Username     string `json:"username"`
 	PasswordHash string `json:"passwordHash"`
 	ReadOnly     bool   `json:"readOnly"`
-	Checklist    bool   `json:"checklist,omitempty"`
 }
 
 type APIPrincipal struct {

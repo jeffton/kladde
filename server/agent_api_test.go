@@ -221,6 +221,46 @@ func TestAgentAPIMoveRenamesAndMovesCollection(t *testing.T) {
 	}
 }
 
+func TestAgentPagedEdit(t *testing.T) {
+	s, token, user := makeAgentTestServer(t, false)
+	dir := s.userNotesDir(user)
+	prefix := strings.Repeat("Læs mere her.\r\n", 700)
+	line := "- [ ] Test 🛒\r\n"
+	if _, _, err := s.saveNote(dir, "Plan", "", prefix+line+line); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, body string, want int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.handleAgentNoteByPath(w, authRequest(method, "/api/notes/Plan?page=1", token, body))
+		if w.Code != want {
+			t.Fatalf("status %d, want %d", w.Code, want)
+		}
+		return w.Body.String()
+	}
+	var page struct {
+		Rows     []string
+		Offset   int
+		Revision string
+	}
+	if err := json.Unmarshal([]byte(request("GET", "", 200)), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Offset == 0 || page.Revision == "" || page.Rows[701-page.Offset]+"\n" != line {
+		t.Fatal("missing second occurrence")
+	}
+	patch := `{"find":"[ ]","replace":"[x]","line":702,"revision":"` + page.Revision + `"}`
+	request("POST", patch, 200)
+	request("PATCH", strings.Replace(patch, "702", "701", 1), 409)
+	saved, err := s.getNote(dir, "Plan", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Content != prefix+line+"- [x] Test 🛒\r\n" {
+		t.Fatal("unexpected changes outside selected match")
+	}
+}
+
 func TestAgentAPIDeleteRevokesShares(t *testing.T) {
 	s, token, _ := makeAgentTestServer(t, false)
 	userDir := s.userNotesDir("david")
@@ -307,12 +347,14 @@ func TestAgentAPIReadOnlyKeyBlocksWrites(t *testing.T) {
 		t.Fatalf("expected PUT 403 for readonly key, got %d body=%s", putW.Code, putW.Body.String())
 	}
 
-	patchReq := authRequest(http.MethodPatch, "/api/notes/Plan", token, `{"find":"før","replace":"efter"}`)
-	patchReq.Header.Set("Content-Type", "application/json")
-	patchW := httptest.NewRecorder()
-	s.handleAgentNoteByPath(patchW, patchReq)
-	if patchW.Code != http.StatusForbidden {
-		t.Fatalf("expected PATCH 403 for readonly key, got %d body=%s", patchW.Code, patchW.Body.String())
+	for _, method := range []string{http.MethodPatch, http.MethodPost} {
+		patchReq := authRequest(method, "/api/notes/Plan", token, `{"find":"før","replace":"efter"}`)
+		patchReq.Header.Set("Content-Type", "application/json")
+		patchW := httptest.NewRecorder()
+		s.handleAgentNoteByPath(patchW, patchReq)
+		if patchW.Code != http.StatusForbidden {
+			t.Fatalf("expected %s 403 for readonly key, got %d body=%s", method, patchW.Code, patchW.Body.String())
+		}
 	}
 
 	deleteReq := authRequest(http.MethodDelete, "/api/notes/Plan", token, "")

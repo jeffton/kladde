@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -113,7 +117,7 @@ func (s *Server) handleAgentAPI(w http.ResponseWriter, r *http.Request) {
 			"GET /api/notes":            "List all notes (JSON)",
 			"GET /api/notes/{path}":     "Read note (markdown)",
 			"PUT /api/notes/{path}":     "Write note (markdown body)",
-			"PATCH /api/notes/{path}":   "Find-and-replace (JSON: {find, replace})",
+			"PATCH /api/notes/{path}":   "Find-and-replace (JSON: {find, replace, line?, revision?}); POST also accepted",
 			"DELETE /api/notes/{path}":  "Delete note",
 			"PUT /api/move":             "Move/rename note (JSON: {from, to})",
 			"GET /api/search?q={query}": "Full-text search across notes (JSON)",
@@ -152,6 +156,17 @@ func (s *Server) handleAgentNotes(w http.ResponseWriter, r *http.Request) {
 	notes, err := s.listNotes(userDir)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	if r.URL.Query().Has("page") {
+		sort.SliceStable(notes, func(i, j int) bool { return notes[i].Starred && !notes[j].Starred })
+		rows := make([][]any, 0, len(notes))
+		for _, n := range notes {
+			href := (&url.URL{Path: "/api/notes/" + n.Key}).EscapedPath()
+			rows = append(rows, []any{href, n.Title, n.Collection, n.Starred})
+		}
+		writePage(w, r, rows, "")
 		return
 	}
 
@@ -197,7 +212,7 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeMarkdown(w, http.StatusOK, note.Content)
+		writeAgentNote(w, r, note)
 	case http.MethodPut:
 		if principal.ReadOnly {
 			writeError(w, http.StatusForbidden, errors.New("api key is read-only"))
@@ -226,16 +241,13 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusCreated
 		}
 		writeMarkdown(w, status, note.Content)
-	case http.MethodPatch:
+	case http.MethodPatch, http.MethodPost:
 		if principal.ReadOnly {
 			writeError(w, http.StatusForbidden, errors.New("api key is read-only"))
 			return
 		}
 
-		var payload struct {
-			Find    string `json:"find"`
-			Replace string `json:"replace"`
-		}
+		var payload agentPatch
 		if err := decodeJSONBody(w, r, &payload); err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
@@ -245,12 +257,12 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		updated, status, err := s.patchNote(userDir, title, collection, payload.Find, payload.Replace)
+		updated, status, err := s.patchNote(userDir, title, collection, payload)
 		if err != nil {
 			writeError(w, status, err)
 			return
 		}
-		writeMarkdown(w, http.StatusOK, updated)
+		writeAgentNote(w, r, updated)
 	case http.MethodDelete:
 		if principal.ReadOnly {
 			writeError(w, http.StatusForbidden, errors.New("api key is read-only"))
@@ -275,28 +287,97 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) patchNote(dir, title, collection, find, replace string) (string, int, error) {
+func noteRevision(note *Note) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(note.Content)))
+}
+
+func writeAgentNote(w http.ResponseWriter, r *http.Request, note *Note) {
+	if r.URL.Query().Has("page") {
+		writePage(w, r, strings.Split(note.Content, "\n"), noteRevision(note))
+		return
+	}
+	writeMarkdown(w, http.StatusOK, note.Content)
+}
+
+func writePage[T any](w http.ResponseWriter, r *http.Request, rows []T, revision string) {
+	page, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || page < 0 {
+		writeError(w, http.StatusBadRequest, errors.New("invalid page"))
+		return
+	}
+	// Leave room for the serialized JSON in a Connect IQ response.
+	const size = 8 * 1024
+	starts := []int{0}
+	used := 0
+	for i, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if used > 0 && used+len(encoded)+1 > size {
+			starts = append(starts, i)
+			used = 0
+		}
+		used += len(encoded) + 1
+	}
+	if page >= len(starts) {
+		writeError(w, http.StatusConflict, errors.New("page no longer exists"))
+		return
+	}
+	starts = append(starts, len(rows))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rows": rows[starts[page]:starts[page+1]], "offset": starts[page],
+		"pages": len(starts) - 1, "count": len(rows), "revision": revision,
+	})
+}
+
+type agentPatch struct {
+	Find     string `json:"find"`
+	Replace  string `json:"replace"`
+	Line     *int   `json:"line"`
+	Revision string `json:"revision"`
+}
+
+func (s *Server) patchNote(dir, title, collection string, patch agentPatch) (*Note, int, error) {
 	s.notesMu.Lock()
 	defer s.notesMu.Unlock()
 	note, err := s.getNote(dir, title, collection)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", http.StatusNotFound, errors.New("note not found")
+		return nil, http.StatusNotFound, errors.New("note not found")
 	}
 	if err != nil {
-		return "", http.StatusInternalServerError, err
+		return nil, http.StatusInternalServerError, err
 	}
-	count := strings.Count(note.Content, find)
+	if patch.Revision != "" && patch.Revision != noteRevision(note) {
+		return nil, http.StatusConflict, errors.New("note changed")
+	}
+	text := note.Content
+	var lines []string
+	if patch.Line != nil {
+		lines = strings.Split(text, "\n")
+		if *patch.Line < 1 || *patch.Line > len(lines) {
+			return nil, http.StatusConflict, errors.New("line does not exist")
+		}
+		text = lines[*patch.Line-1]
+	}
+	count := strings.Count(text, patch.Find)
 	if count == 0 {
-		return "", http.StatusConflict, errors.New("find string not found")
+		return nil, http.StatusConflict, errors.New("find string not found")
 	}
 	if count > 1 {
-		return "", http.StatusConflict, fmt.Errorf("find string matched %d locations; expected exactly 1", count)
+		return nil, http.StatusConflict, fmt.Errorf("find string matched %d locations; expected exactly 1", count)
 	}
-	updated := strings.Replace(note.Content, find, replace, 1)
-	if _, _, err := s.saveNoteLocked(dir, title, collection, updated); err != nil {
-		return "", http.StatusInternalServerError, err
+	updated := strings.Replace(text, patch.Find, patch.Replace, 1)
+	if patch.Line != nil {
+		lines[*patch.Line-1] = updated
+		updated = strings.Join(lines, "\n")
 	}
-	return updated, http.StatusOK, nil
+	saved, _, err := s.saveNoteLocked(dir, title, collection, updated)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	return saved, http.StatusOK, nil
 }
 
 func (s *Server) handleAgentMove(w http.ResponseWriter, r *http.Request) {
