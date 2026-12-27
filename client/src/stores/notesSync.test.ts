@@ -132,6 +132,9 @@ describe("notes synchronization", () => {
 
     await harness.controller.syncWithServer();
 
+    expect(new Headers(harness.requests[0].init?.headers).get("X-Kladde-Edited-At")).toBe(
+      UPDATED_AT,
+    );
     expect(harness.requests.map(({ url, init }) => `${init?.method || "GET"} ${url}`)).toEqual([
       "POST /client-api/notes",
       "PUT /client-api/notes/draft/star",
@@ -202,6 +205,168 @@ describe("notes synchronization", () => {
     expect(harness.cache.get("draft")?.dirty).toBe(false);
   });
 
+  const draft: CachedNote = {
+    key: "list",
+    title: "list",
+    collection: "",
+    content: "offline",
+    updatedAt: UPDATED_AT,
+    dirty: true,
+    existsOnServer: true,
+  };
+  const winner = {
+    ...draft,
+    content: "newer",
+    updatedAt: "2026-07-17T10:01:00.001Z",
+    dirty: false,
+  };
+
+  function activeDraft(ops: PendingOp[] = []) {
+    const harness = makeHarness([draft], ops);
+    harness.selectedKey.value = draft.key;
+    harness.currentContent.value = draft.content;
+    harness.currentUpdatedAt.value = draft.updatedAt;
+    harness.dirty.value = true;
+    return harness;
+  }
+
+  test("a retried autosave keeps the edit time and replaces the losing draft with the winner", async () => {
+    const harness = activeDraft();
+    const stamps: (string | null)[] = [];
+    harness.setApiHandler(async (_input, init) => {
+      stamps.push(new Headers(init?.headers).get("X-Kladde-Edited-At"));
+      if (stamps.length === 1) throw new Error("network lost");
+      return jsonResponse(winner);
+    });
+
+    await expect(harness.controller.saveCurrent()).rejects.toThrow("network lost");
+    await harness.controller.saveCurrent();
+    await harness.controller.saveCurrent();
+
+    expect(stamps).toEqual([UPDATED_AT, UPDATED_AT]);
+    expect(harness.cache.get("list")).toMatchObject(winner);
+    expect(harness.currentContent.value).toBe(winner.content);
+    expect(harness.currentUpdatedAt.value).toBe(winner.updatedAt);
+    expect(harness.dirty.value).toBe(false);
+  });
+
+  test("preserves a later edit and its time while an older response arrives", async () => {
+    const harness = activeDraft();
+    const latest = { ...draft, updatedAt: "2026-07-17T10:01:00.002Z" };
+    const stamps: (string | null)[] = [];
+    harness.setApiHandler(async (_input, init) => {
+      stamps.push(new Headers(init?.headers).get("X-Kladde-Edited-At"));
+      if (stamps.length > 1) return jsonResponse(latest);
+      harness.cache.set("list", latest);
+      harness.currentUpdatedAt.value = latest.updatedAt;
+      return jsonResponse(winner);
+    });
+
+    await harness.controller.saveCurrent();
+    expect(harness.cache.get("list")).toMatchObject(latest);
+    expect(harness.dirty.value).toBe(true);
+    await harness.controller.saveCurrent();
+    expect(stamps).toEqual([UPDATED_AT, latest.updatedAt]);
+    expect(harness.dirty.value).toBe(false);
+  });
+
+  test.each(["save", "create", "rename"])(
+    "a tombstone beats an offline %s without recreating the note",
+    async (operation) => {
+      const rename = {
+        type: "rename",
+        oldKey: "old",
+        newKey: "list",
+        editedAt: UPDATED_AT,
+      } as const;
+      const harness = activeDraft(operation === "rename" ? [rename] : []);
+      if (operation === "create") harness.cache.set("list", { ...draft, existsOnServer: false });
+      let calls = 0;
+      harness.setApiHandler(async (_input, init) => {
+        if (!init?.method) return jsonResponse([]);
+        calls++;
+        return new Response(null, { status: 204 });
+      });
+
+      await harness.controller.syncWithServer();
+      expect(harness.failures).toEqual([]);
+      expect(harness.cache.size).toBe(0);
+      expect(harness.pendingOps.value).toEqual([]);
+      expect(harness.selectedKey.value).toBe("");
+      expect(harness.dirty.value).toBe(false);
+      expect(calls).toBe(1);
+    },
+  );
+
+  test("unfinished deletes and renames without an edit clock defer to the server", async () => {
+    const harness = makeHarness(
+      [{ ...draft, dirty: false }],
+      [
+        { type: "delete", key: "deleted", editedAt: "" },
+        { type: "rename", oldKey: "original", newKey: "list", editedAt: "" },
+      ],
+    );
+    const remote = ["deleted", "original"].map((key) => ({ ...winner, key, title: key }));
+    harness.setApiHandler(async (input, init) => {
+      if (init?.method) throw new Error("unexpected write");
+      const url = requestUrl(input);
+      return jsonResponse(
+        url === "/client-api/notes" ? remote : remote.find((n) => url.endsWith(n.key)),
+      );
+    });
+    await harness.controller.syncWithServer();
+
+    expect(harness.failures).toEqual([]);
+    expect(harness.pendingOps.value).toEqual([]);
+    expect([...harness.cache.keys()]).toEqual(["deleted", "original"]);
+  });
+
+  test("an older offline delete is retired and the newer note is fetched", async () => {
+    const harness = makeHarness([], [{ type: "delete", key: draft.key, editedAt: UPDATED_AT }]);
+    harness.setApiHandler(async (input, init) => {
+      if (init?.method === "DELETE") {
+        expect(new Headers(init.headers).get("X-Kladde-Edited-At")).toBe(UPDATED_AT);
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(requestUrl(input) === "/client-api/notes" ? [winner] : winner);
+    });
+    await harness.controller.syncWithServer();
+
+    expect(harness.failures).toEqual([]);
+    expect(harness.pendingOps.value).toEqual([]);
+    expect(harness.cache.get("list")).toMatchObject(winner);
+  });
+
+  test("a dirty rename sends the latest snapshot once and restores the original when it loses", async () => {
+    const harness = activeDraft([
+      { type: "rename", oldKey: "old", newKey: "list", editedAt: "2026-07-17T09:00:00.000Z" },
+    ]);
+    const original = { ...winner, title: "old", key: "old" };
+    const writes: string[] = [];
+    harness.setApiHandler(async (input, init) => {
+      if (!init?.method) return jsonResponse([original]);
+      writes.push(requestUrl(input));
+      expect(new Headers(init.headers).get("X-Kladde-Edited-At")).toBe(UPDATED_AT);
+      expect(JSON.parse(init.body as string)).toEqual({
+        newTitle: draft.title,
+        newCollection: "",
+        content: draft.content,
+      });
+      return jsonResponse(original);
+    });
+
+    await harness.controller.saveCurrent();
+    await harness.controller.syncWithServer();
+    expect(harness.failures).toEqual([]);
+    expect(writes).toEqual(["/client-api/notes/old/rename"]);
+    expect(harness.pendingOps.value).toEqual([]);
+    expect(harness.cache.has("list")).toBe(false);
+    expect(harness.cache.get("old")).toMatchObject(original);
+    expect(harness.selectedKey.value).toBe("old");
+    expect(harness.currentContent.value).toBe(original.content);
+    expect(harness.dirty.value).toBe(false);
+  });
+
   test("reports non-404 note pull failures instead of claiming a successful sync", async () => {
     const harness = makeHarness();
     harness.setApiHandler(async (input) => {
@@ -266,7 +431,10 @@ describe("notes synchronization", () => {
       dirty: false,
       existsOnServer: true,
     };
-    const harness = makeHarness([target], [{ type: "rename", oldKey: "a", newKey: "b" }]);
+    const harness = makeHarness(
+      [target],
+      [{ type: "rename", oldKey: "a", newKey: "b", editedAt: UPDATED_AT }],
+    );
     const renameRequests: string[] = [];
 
     harness.setApiHandler(async (input) => {
@@ -275,7 +443,9 @@ describe("notes synchronization", () => {
         renameRequests.push(url);
         harness.cache.delete("b");
         harness.cache.set("c", { ...target, key: "c", title: "c" });
-        harness.pendingOps.value = [{ type: "rename", oldKey: "a", newKey: "c" }];
+        harness.pendingOps.value = [
+          { type: "rename", oldKey: "a", newKey: "c", editedAt: UPDATED_AT },
+        ];
         return jsonResponse({ ...target, key: "b", title: "b" });
       }
       if (url.endsWith("/b/rename")) {
@@ -306,13 +476,19 @@ describe("notes synchronization", () => {
       dirty: false,
       existsOnServer: true,
     };
-    const harness = makeHarness([target], [{ type: "rename", oldKey: "a", newKey: "b" }]);
+    const harness = makeHarness(
+      [target],
+      [{ type: "rename", oldKey: "a", newKey: "b", editedAt: UPDATED_AT }],
+    );
     const deletes: string[] = [];
 
     harness.setApiHandler(async (input, init) => {
       const url = requestUrl(input);
       if (url === "/client-api/notes/a/rename") {
-        await harness.controller.mutatePendingOps(() => [{ type: "delete", key: "a" }], "b");
+        await harness.controller.mutatePendingOps(
+          () => [{ type: "delete", key: "a", editedAt: UPDATED_AT }],
+          "b",
+        );
         return jsonResponse({ ...target, key: "b 2", title: "b 2" });
       }
       if (init?.method === "DELETE") {
@@ -340,7 +516,10 @@ describe("notes synchronization", () => {
       dirty: false,
       existsOnServer: true,
     };
-    const harness = makeHarness([target], [{ type: "rename", oldKey: "old", newKey: "new" }]);
+    const harness = makeHarness(
+      [target],
+      [{ type: "rename", oldKey: "old", newKey: "new", editedAt: UPDATED_AT }],
+    );
     let renameFailed = false;
     harness.setApiHandler(async (input, init) => {
       const url = requestUrl(input);

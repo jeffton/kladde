@@ -59,12 +59,20 @@ func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		note, err := s.createNote(userDir, title, collection, payload.Content)
+		at, ok := editTime(w, r)
+		if !ok {
+			return
+		}
+		note, err := s.createNoteAt(userDir, title, collection, payload.Content, at)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 
+		if note == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		s.broadcastNoteChange(session.User.Username, NoteChangeEvent{
 			Type:       "note_changed",
 			Key:        note.Key,
@@ -167,7 +175,7 @@ func (s *Server) handleNoteContent(w http.ResponseWriter, r *http.Request, route
 	case http.MethodPut:
 		s.saveNoteResponse(w, r, route)
 	case http.MethodDelete:
-		s.deleteNoteResponse(w, route)
+		s.deleteNoteResponse(w, r, route)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -184,33 +192,59 @@ func (s *Server) readNoteResponse(w http.ResponseWriter, route noteRoute) {
 
 func (s *Server) saveNoteResponse(w http.ResponseWriter, r *http.Request, route noteRoute) {
 	var payload struct {
-		Content string `json:"content"`
+		Content       *string `json:"content"`
+		ContentBase64 []byte  `json:"contentBase64"`
 	}
 	if err := decodeJSONBody(w, r, &payload); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-
-	note, action, err := s.saveNote(route.dir, route.title, route.collection, payload.Content)
+	if (payload.Content == nil) == (payload.ContentBase64 == nil) {
+		writeError(w, http.StatusBadRequest, errors.New("expected content or contentBase64"))
+		return
+	}
+	content := string(payload.ContentBase64)
+	if payload.Content != nil {
+		content = *payload.Content
+	}
+	at, ok := editTime(w, r)
+	if !ok {
+		return
+	}
+	note, action, err := s.saveNoteAt(route.dir, route.title, route.collection, content, at)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-
-	s.broadcastNoteChange(route.username, NoteChangeEvent{
-		Type:       "note_changed",
-		Key:        note.Key,
-		Title:      note.Title,
-		Collection: note.Collection,
-		Action:     action,
-		Origin:     route.origin,
-	})
+	if action != "" {
+		s.broadcastNoteChange(route.username, NoteChangeEvent{
+			Type: "note_changed", Key: note.Key, Title: note.Title, Collection: note.Collection,
+			Action: action, Origin: route.origin,
+		})
+	}
+	if r.URL.Query().Get("return") == "minimal" {
+		writeJSON(w, http.StatusOK, map[string]bool{"saved": action != ""})
+		return
+	}
+	if note == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	writeJSON(w, http.StatusOK, note)
 }
 
-func (s *Server) deleteNoteResponse(w http.ResponseWriter, route noteRoute) {
-	if err := s.deleteNote(route.dir, route.title, route.collection); err != nil {
+func (s *Server) deleteNoteResponse(w http.ResponseWriter, r *http.Request, route noteRoute) {
+	at, ok := editTime(w, r)
+	if !ok {
+		return
+	}
+	applied, err := s.deleteNoteAt(route.dir, route.title, route.collection, at, r.Header.Get("X-Kladde-Edited-At") != "")
+	if err != nil {
 		writeNoteLookupError(w, err)
+		return
+	}
+	if !applied {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -235,6 +269,7 @@ func (s *Server) renameNoteResponse(w http.ResponseWriter, r *http.Request, rout
 	var payload struct {
 		NewTitle      string  `json:"newTitle"`
 		NewCollection *string `json:"newCollection"`
+		Content       *string `json:"content"`
 	}
 	if err := decodeJSONBody(w, r, &payload); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -256,13 +291,31 @@ func (s *Server) renameNoteResponse(w http.ResponseWriter, r *http.Request, rout
 		return
 	}
 
-	note, err := s.renameNote(route.dir, route.title, route.collection, newTitle, newCollection)
+	at, ok := editTime(w, r)
+	if !ok {
+		return
+	}
+	note, err := s.renameNoteAt(route.dir, route.title, route.collection, newTitle, newCollection, payload.Content, at)
 	if err != nil {
 		writeNoteLookupError(w, err)
 		return
 	}
 
+	if note == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	oldKey := noteStorageKey(route.title, route.collection)
+	if oldKey == note.Key {
+		if at.Equal(note.UpdatedAt) {
+			s.broadcastNoteChange(route.username, NoteChangeEvent{
+				Type: "note_changed", Key: note.Key, Title: note.Title, Collection: note.Collection,
+				Action: "updated", Origin: route.origin,
+			})
+		}
+		writeJSON(w, http.StatusOK, note)
+		return
+	}
 	oldFile := shareFileRef(route.username, route.title, route.collection)
 	newFile := shareFileRef(route.username, note.Title, note.Collection)
 	if err := s.retargetSharesForFile(oldFile, newFile); err != nil {

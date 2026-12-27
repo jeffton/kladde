@@ -93,6 +93,9 @@ test.describe("Share flow", () => {
       fullPage: true,
     });
 
+    const save = guestPage.waitForRequest(
+      (request) => request.method() === "PUT" && request.url().includes("/client-api/share/"),
+    );
     await guestEditor.click();
     await guestPage.keyboard.press(isMac ? "Meta+A" : "Control+A");
     await guestPage.keyboard.type("# Delt note");
@@ -100,7 +103,7 @@ test.describe("Share flow", () => {
     await guestPage.keyboard.press("Enter");
     await guestPage.keyboard.type("opdateret fra gæst");
 
-    await guestPage.waitForTimeout(1200);
+    expect((await save).headers()["x-kladde-edited-at"]).toBeTruthy();
 
     await expect(editor(page)).toContainText("opdateret fra gæst", { timeout: 15000 });
 

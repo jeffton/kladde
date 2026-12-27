@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -116,16 +118,17 @@ func (s *Server) handleAgentAPI(w http.ResponseWriter, r *http.Request) {
 			"GET /api":                  "Self-documenting API info",
 			"GET /api/notes":            "List all notes (JSON)",
 			"GET /api/notes/{path}":     "Read note (markdown)",
-			"PUT /api/notes/{path}":     "Write note (markdown body)",
-			"PATCH /api/notes/{path}":   "Find-and-replace (JSON: {find, replace, line?}); POST also accepted",
+			"PUT /api/notes/{path}":     "Write a whole note (markdown body or JSON: {content})",
+			"PATCH /api/notes/{path}":   "Find-and-replace (JSON: {find, replace})",
 			"DELETE /api/notes/{path}":  "Delete note",
 			"PUT /api/move":             "Move/rename note (JSON: {from, to})",
 			"GET /api/search?q={query}": "Full-text search across notes (JSON)",
 		},
-		"auth": "Bearer token in Authorization header",
+		"auth":      "Bearer token in Authorization header",
+		"edit-time": "Capture X-Kladde-Edited-At (UTC RFC3339) at edit time and reuse it for retries. Newest edit wins per note. Synchronous requests without it use server time.",
 		"content-type": map[string]string{
 			"GET /api/notes/{path}":   "text/markdown",
-			"PUT /api/notes/{path}":   "text/markdown",
+			"PUT /api/notes/{path}":   "text/markdown or application/json",
 			"PATCH /api/notes/{path}": "application/json request, text/markdown response",
 			"PUT /api/move":           "application/json",
 			"GET /api/notes":          "application/json",
@@ -222,6 +225,14 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaType == "application/json" {
+			s.saveNoteResponse(w, r, noteRoute{
+				username: principal.Username, dir: userDir, title: title, collection: collection,
+			})
+			return
+		}
+
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxMarkdownBodySize))
 		if err != nil {
 			var limit *http.MaxBytesError
@@ -233,18 +244,26 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		note, action, err := s.saveNote(userDir, title, collection, string(body))
+		at, ok := editTime(w, r)
+		if !ok {
+			return
+		}
+		note, action, err := s.saveNoteAt(userDir, title, collection, string(body), at)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 
+		if note == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		status := http.StatusOK
 		if action == "created" {
 			status = http.StatusCreated
 		}
 		writeMarkdown(w, status, note.Content)
-	case http.MethodPatch, http.MethodPost:
+	case http.MethodPatch:
 		if principal.ReadOnly {
 			writeError(w, http.StatusForbidden, errors.New("api key is read-only"))
 			return
@@ -260,35 +279,23 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		updated, status, err := s.patchNote(userDir, title, collection, payload)
+		at, ok := editTime(w, r)
+		if !ok {
+			return
+		}
+		updated, status, err := s.patchNote(userDir, title, collection, payload, at)
 		if err != nil {
 			writeError(w, status, err)
 			return
 		}
-		if r.URL.Query().Get("return") == "minimal" {
-			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-			return
-		}
-		writeAgentNote(w, r, updated)
+		writeMarkdown(w, http.StatusOK, updated.Content)
 	case http.MethodDelete:
 		if principal.ReadOnly {
 			writeError(w, http.StatusForbidden, errors.New("api key is read-only"))
 			return
 		}
 
-		if err := s.deleteNote(userDir, title, collection); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				writeError(w, http.StatusNotFound, errors.New("note not found"))
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		if err := s.revokeSharesForFile(shareFileRef(principal.Username, title, collection)); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		s.deleteNoteResponse(w, r, noteRoute{username: principal.Username, dir: userDir, title: title, collection: collection})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -300,7 +307,13 @@ func noteRevision(note *Note) string {
 
 func writeAgentNote(w http.ResponseWriter, r *http.Request, note *Note) {
 	if r.URL.Query().Has("page") {
-		writePage(w, r, strings.Split(note.Content, "\n"), noteRevision(note))
+		rows := strings.Split(note.Content, "\n")
+		if r.URL.Query().Get("encoding") == "base64" {
+			for i, line := range rows {
+				rows[i] = base64.StdEncoding.EncodeToString([]byte(line))
+			}
+		}
+		writePage(w, r, rows, noteRevision(note))
 		return
 	}
 	writeMarkdown(w, http.StatusOK, note.Content)
@@ -342,31 +355,9 @@ func writePage[T any](w http.ResponseWriter, r *http.Request, rows []T, revision
 type agentPatch struct {
 	Find    string `json:"find"`
 	Replace string `json:"replace"`
-	Line    *int   `json:"line"`
 }
 
 func (patch agentPatch) apply(text string) (string, error) {
-	if patch.Line != nil {
-		lines := strings.Split(text, "\n")
-		match, count := 0, 0
-		for i, line := range lines {
-			if line != patch.Find && line != patch.Replace {
-				continue
-			}
-			match = i
-			count++
-			if i+1 == *patch.Line {
-				count = 1
-				break
-			}
-		}
-		if count != 1 {
-			return "", errors.New("expected a single matching line")
-		}
-		lines[match] = patch.Replace
-		return strings.Join(lines, "\n"), nil
-	}
-
 	count := strings.Count(text, patch.Find)
 	if count == 0 {
 		return "", errors.New("find string not found")
@@ -377,7 +368,7 @@ func (patch agentPatch) apply(text string) (string, error) {
 	return strings.Replace(text, patch.Find, patch.Replace, 1), nil
 }
 
-func (s *Server) patchNote(dir, title, collection string, patch agentPatch) (*Note, int, error) {
+func (s *Server) patchNote(dir, title, collection string, patch agentPatch, at time.Time) (*Note, int, error) {
 	s.notesMu.Lock()
 	defer s.notesMu.Unlock()
 	note, err := s.getNote(dir, title, collection)
@@ -387,6 +378,9 @@ func (s *Server) patchNote(dir, title, collection string, patch agentPatch) (*No
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
+	if !at.After(note.UpdatedAt) {
+		return note, http.StatusOK, nil
+	}
 	updated, err := patch.apply(note.Content)
 	if err != nil {
 		return nil, http.StatusConflict, err
@@ -394,7 +388,7 @@ func (s *Server) patchNote(dir, title, collection string, patch agentPatch) (*No
 	if updated == note.Content {
 		return note, http.StatusOK, nil
 	}
-	saved, _, err := s.saveNoteLocked(dir, title, collection, updated)
+	saved, _, err := s.saveNoteLocked(dir, title, collection, updated, at)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
@@ -442,7 +436,11 @@ func (s *Server) handleAgentMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	note, err := s.renameNote(userDir, oldTitle, oldCollection, newTitle, newCollection)
+	at, ok := editTime(w, r)
+	if !ok {
+		return
+	}
+	note, err := s.renameNoteAt(userDir, oldTitle, oldCollection, newTitle, newCollection, nil, at)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			writeError(w, http.StatusNotFound, errors.New("note not found"))
@@ -452,6 +450,10 @@ func (s *Server) handleAgentMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if note == nil || note.Key == noteStorageKey(oldTitle, oldCollection) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	oldFile := shareFileRef(principal.Username, oldTitle, oldCollection)
 	newFile := shareFileRef(principal.Username, note.Title, note.Collection)
 	if err := s.retargetSharesForFile(oldFile, newFile); err != nil {

@@ -1,5 +1,12 @@
 import { computed, onUnmounted, reactive, ref, type ComputedRef } from "vue";
-import { ApiError, apiFetch, clientOrigin, sharedNotePathApi } from "../stores/notesApi";
+import {
+  ApiError,
+  apiFetch,
+  clientOrigin,
+  editHeaders,
+  sharedNotePathApi,
+} from "../stores/notesApi";
+import { editTimestamp } from "../stores/notesModel";
 import { isUnauthorizedError } from "../stores/notesErrors";
 import { t } from "../i18n";
 import type {
@@ -142,7 +149,7 @@ export function useShareSession({ isShareRoute, shareToken }: UseShareSessionOpt
     setShareSync("synced", shareMode.value === "view" ? t("shareReadonly") : t("syncedShort"));
   }
 
-  async function fetchSharedNote(force = false): Promise<boolean> {
+  async function fetchSharedNote(): Promise<boolean> {
     if (!shareToken.value) {
       shareLoading.value = false;
       shareError.value = t("genericError");
@@ -151,14 +158,16 @@ export function useShareSession({ isShareRoute, shareToken }: UseShareSessionOpt
       return false;
     }
 
-    if (shareDirty.value && !force) {
-      sharePendingRefresh.value = true;
-      return true;
-    }
-
+    const token = shareToken.value;
+    const updatedAt = shareStore.currentUpdatedAt;
     try {
-      const response = await apiFetch(sharedNotePathApi(shareToken.value));
+      const response = await apiFetch(sharedNotePathApi(token));
       const note = (await response.json()) as SharedNoteResponse;
+      if (token !== shareToken.value || updatedAt !== shareStore.currentUpdatedAt) return true;
+      if (shareDirty.value || shareSaving.value) {
+        sharePendingRefresh.value = true;
+        return true;
+      }
       applySharedNote(note);
       return true;
     } catch (err) {
@@ -173,55 +182,33 @@ export function useShareSession({ isShareRoute, shareToken }: UseShareSessionOpt
     }
   }
 
-  async function refreshSharedNoteForReconnect(): Promise<boolean> {
-    if (!shareToken.value) {
-      shareError.value = t("genericError");
-      shareReconnectHalted = true;
-      setShareSync("error", shareError.value);
-      return false;
-    }
-
-    try {
-      const response = await apiFetch(sharedNotePathApi(shareToken.value));
-      const note = (await response.json()) as SharedNoteResponse;
-
-      if (shareDirty.value || shareSaving.value) {
-        sharePendingRefresh.value = true;
-        return true;
-      }
-
-      applySharedNote(note);
-      return true;
-    } catch (err) {
-      shareError.value = toShareMessage(err);
-      setShareSync("error", shareError.value);
-      if (isFatalShareError(err)) {
-        shareReconnectHalted = true;
-      }
-      return false;
-    }
-  }
-
   async function saveSharedNote() {
-    if (!shareToken.value || shareMode.value !== "edit" || !shareDirty.value || shareSaving.value)
+    const token = shareToken.value;
+    const editedAt = shareStore.currentUpdatedAt;
+    if (!token || !editedAt || shareMode.value !== "edit" || !shareDirty.value || shareSaving.value)
       return;
 
     shareSaving.value = true;
     setShareSync("syncing", t("syncingShort"));
 
     try {
-      const response = await apiFetch(sharedNotePathApi(shareToken.value), {
+      const response = await apiFetch(sharedNotePathApi(token), {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: editHeaders(editedAt),
         body: JSON.stringify({ content: shareStore.currentContent }),
       });
 
-      const note = (await response.json()) as SharedNoteResponse;
-      applySharedNote(note);
-
-      if (sharePendingRefresh.value) {
-        await fetchSharedNote(true);
+      const note = response.status === 204 ? null : ((await response.json()) as SharedNoteResponse);
+      if (token !== shareToken.value) return;
+      if (shareStore.currentUpdatedAt !== editedAt) {
+        scheduleShareSave();
+        return;
       }
+
+      const refresh = sharePendingRefresh.value;
+      if (note) applySharedNote(note);
+      else resetShareStoreState();
+      if (!note || refresh) void fetchSharedNote();
     } catch (err) {
       shareError.value = toShareMessage(err);
       setShareSync("error", shareError.value);
@@ -264,12 +251,11 @@ export function useShareSession({ isShareRoute, shareToken }: UseShareSessionOpt
   async function attemptShareReconnect() {
     if (shareDestroyed || !isShareRoute.value || shareReconnectHalted) return;
 
-    const refreshed = await refreshSharedNoteForReconnect();
-    if (!refreshed) {
-      if (!shareReconnectHalted) {
-        scheduleShareReconnect();
-      }
-      return;
+    if (shareDirty.value) {
+      await saveSharedNote();
+      if (shareDirty.value) return scheduleShareReconnect();
+    } else if (!(await fetchSharedNote())) {
+      return scheduleShareReconnect();
     }
 
     connectShareSocket();
@@ -350,18 +336,15 @@ export function useShareSession({ isShareRoute, shareToken }: UseShareSessionOpt
       return;
     }
 
-    const loaded = await fetchSharedNote(true);
-    if (!loaded) {
-      return;
-    }
+    const loaded = await fetchSharedNote();
+    if (!loaded) return;
 
     connectShareSocket();
   }
 
   shareStore.setCurrentContent = async (content: string) => {
-    if (shareMode.value !== "edit") return;
-    if (content === shareStore.currentContent) return;
-
+    if (shareMode.value !== "edit" || content === shareStore.currentContent) return;
+    const updatedAt = editTimestamp();
     shareStore.currentContent = content;
 
     if (shareStore.selectedKey) {
@@ -373,7 +356,6 @@ export function useShareSession({ isShareRoute, shareToken }: UseShareSessionOpt
 
     if (shareStore.notes.length > 0) {
       const current = shareStore.notes[0];
-      const updatedAt = new Date().toISOString();
       shareStore.notes = [
         {
           ...current,

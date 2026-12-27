@@ -26,7 +26,9 @@ import {
 } from "./notesErrors";
 import {
   buildNoteKey,
+  editTimestamp,
   isServerBacked,
+  newerTs,
   normalizeCollection,
   normalizeNoteKey,
   normalizeTs,
@@ -338,6 +340,7 @@ export const useNotesStore = defineStore("notes", () => {
       const latestLocal = await getCachedNote(key);
       if (generation !== sessionGeneration) return;
 
+      if (latestLocal && tsMs(latestLocal.updatedAt) > tsMs(serverNote.updatedAt)) return;
       if (!latestLocal?.dirty) {
         if (serverNote.key !== key) {
           await deleteCachedNote(key);
@@ -392,6 +395,7 @@ export const useNotesStore = defineStore("notes", () => {
     oldKey: string,
     desiredTitle: string,
     desiredCollection: string,
+    editedAt: string,
   ) => {
     const local = await getCachedNote(oldKey);
     if (!local) throw new Error(t("noNoteSelected"));
@@ -414,6 +418,7 @@ export const useNotesStore = defineStore("notes", () => {
       key: targetKey,
       title: targetTitle,
       collection: normalizedCollection,
+      updatedAt: local.dirty ? newerTs(local.updatedAt, editedAt) : editedAt,
       dirty: Boolean(local.dirty),
       existsOnServer: local.existsOnServer,
     };
@@ -620,7 +625,7 @@ export const useNotesStore = defineStore("notes", () => {
       title: resolvedTitle,
       collection: normalizedCollection,
       content: "",
-      updatedAt: new Date().toISOString(),
+      updatedAt: editTimestamp(),
       dirty: true,
       existsOnServer: false,
     });
@@ -637,7 +642,12 @@ export const useNotesStore = defineStore("notes", () => {
     return key;
   };
 
-  const renameSelected = async (oldKey: string, newTitle: string, collectionOverride?: string) => {
+  const renameSelected = async (
+    oldKey: string,
+    editedAt: string,
+    newTitle: string,
+    collectionOverride?: string,
+  ) => {
     await flushPendingWrites();
     const requestedTitle = (newTitle || "").trim();
 
@@ -652,13 +662,16 @@ export const useNotesStore = defineStore("notes", () => {
     }
 
     const wasServerBacked = isServerBacked(local);
-    const renamedKey = await applyLocalRename(oldKey, requestedTitle, targetCollection);
+    const renamedKey = await applyLocalRename(oldKey, requestedTitle, targetCollection, editedAt);
 
     await mutatePendingOps((ops) => {
       const chainIdx = ops.findIndex((op) => op.type === "rename" && op.newKey === oldKey);
-      let next = retargetPendingKey(ops, oldKey, renamedKey);
+      const next = retargetPendingKey(ops, oldKey, renamedKey);
 
-      if (wasServerBacked && chainIdx === -1) {
+      if (chainIdx !== -1) {
+        const chain = next[chainIdx];
+        if (chain.type === "rename") chain.editedAt = editedAt;
+      } else if (wasServerBacked) {
         const dependencyIndex = next.findIndex((op) => {
           if (op.type === "rename") {
             return op.oldKey === renamedKey || op.newKey === renamedKey;
@@ -666,7 +679,7 @@ export const useNotesStore = defineStore("notes", () => {
           return op.key === renamedKey;
         });
         const insertAt = dependencyIndex === -1 ? next.length : dependencyIndex;
-        next.splice(insertAt, 0, { type: "rename", oldKey, newKey: renamedKey });
+        next.splice(insertAt, 0, { type: "rename", oldKey, newKey: renamedKey, editedAt });
       }
 
       return next;
@@ -680,18 +693,21 @@ export const useNotesStore = defineStore("notes", () => {
   };
 
   // Local identity changes and server replay must not interleave across tabs.
-  const withSelectedNoteLock = async <T>(task: (key: string) => Promise<T>) => {
+  const withSelectedNoteLock = async <T>(task: (key: string, editedAt: string) => Promise<T>) => {
     const key = selectedKey.value;
+    const editedAt = editTimestamp();
     const generation = sessionGeneration;
     if (!key) throw new Error(t("noNoteSelected"));
     return withPendingOpsLock(() => {
       if (generation !== sessionGeneration) throw new Error(t("noNoteSelected"));
-      return task(key);
+      return task(key, editedAt);
     });
   };
 
   const renameCurrent = (newTitle: string, collectionOverride?: string) =>
-    withSelectedNoteLock((key) => renameSelected(key, newTitle, collectionOverride));
+    withSelectedNoteLock((key, editedAt) =>
+      renameSelected(key, editedAt, newTitle, collectionOverride),
+    );
 
   const moveCurrentToCollection = async (nextCollection: string) => {
     if (!selectedKey.value) throw new Error(t("noNoteSelected"));
@@ -699,7 +715,7 @@ export const useNotesStore = defineStore("notes", () => {
     return renameCurrent(current.title, normalizeCollection(nextCollection));
   };
 
-  const deleteSelected = async (keyToDelete: string) => {
+  const deleteSelected = async (keyToDelete: string, editedAt: string) => {
     await flushPendingWrites();
     const local = await getCachedNote(keyToDelete);
     if (!local) throw new Error(t("noNoteSelected"));
@@ -740,7 +756,7 @@ export const useNotesStore = defineStore("notes", () => {
       });
 
       if (shouldDeleteOnServer) {
-        pruned.push({ type: "delete", key: deleteTarget });
+        pruned.push({ type: "delete", key: deleteTarget, editedAt });
       }
 
       return pruned;

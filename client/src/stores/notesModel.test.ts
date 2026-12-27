@@ -8,6 +8,8 @@ import {
   splitNoteKey,
 } from "./notesModel";
 
+const editedAt = "2026-07-17T10:00:00.000Z";
+
 describe("notesModel helpers", () => {
   test("builds and splits keys with optional collections", () => {
     expect(buildNoteKey("shopping")).toBe("shopping");
@@ -26,27 +28,31 @@ describe("notesModel helpers", () => {
     expect(
       retargetPendingKey(
         [
-          { type: "rename", oldKey: "work/old", newKey: "work/new" },
-          { type: "delete", key: "work/old" },
+          { type: "rename", oldKey: "work/old", newKey: "work/new", editedAt },
+          { type: "delete", key: "work/old", editedAt },
           { type: "star", key: "work/old", starred: true },
         ],
         "work/old",
         "work/final",
       ),
     ).toEqual([
-      { type: "rename", oldKey: "work/final", newKey: "work/new" },
-      { type: "delete", key: "work/final" },
+      { type: "rename", oldKey: "work/final", newKey: "work/new", editedAt },
+      { type: "delete", key: "work/final", editedAt },
       { type: "star", key: "work/final", starred: true },
     ]);
   });
 
   test("compares pending operations by shape and payload", () => {
-    expect(samePendingOp({ type: "delete", key: "a" }, { type: "delete", key: "a" })).toBe(true);
-    expect(samePendingOp({ type: "delete", key: "a" }, { type: "delete", key: "b" })).toBe(false);
+    const deletion = { type: "delete", key: "a", editedAt } as const;
+    expect(samePendingOp(deletion, { ...deletion })).toBe(true);
+    expect(samePendingOp(deletion, { ...deletion, key: "b" })).toBe(false);
+    expect(samePendingOp(deletion, { ...deletion, editedAt: "2026-07-17T10:01:00.000Z" })).toBe(
+      false,
+    );
     expect(
       samePendingOp(
-        { type: "rename", oldKey: "a", newKey: "b" },
-        { type: "rename", oldKey: "a", newKey: "b" },
+        { type: "rename", oldKey: "a", newKey: "b", editedAt },
+        { type: "rename", oldKey: "a", newKey: "b", editedAt },
       ),
     ).toBe(true);
   });

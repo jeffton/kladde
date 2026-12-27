@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNoteWritesPreserveInheritedACLAccess(t *testing.T) {
@@ -68,7 +69,7 @@ func TestNoteWritesPreserveInheritedACLAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSharedAccess(filepath.Join(dir, ".stars.json"), false)
-	if _, err := s.renameNote(dir, "Access probe", "collection", "Access probe", "moved"); err != nil {
+	if _, err := s.renameNoteAt(dir, "Access probe", "collection", "Access probe", "moved", nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	assertSharedAccess(filepath.Join(dir, "moved"), true)

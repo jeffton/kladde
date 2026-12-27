@@ -15,8 +15,8 @@ export interface CachedNote extends NoteMeta {
 }
 
 export type PendingOp =
-  | { type: "rename"; oldKey: string; newKey: string }
-  | { type: "delete"; key: string }
+  | { type: "rename"; oldKey: string; newKey: string; editedAt: string }
+  | { type: "delete"; key: string; editedAt: string }
   | { type: "star"; key: string; starred: boolean };
 
 export type StoredPendingOp = PendingOp & { id: number };

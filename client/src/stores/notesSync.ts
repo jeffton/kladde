@@ -1,8 +1,8 @@
 import type { Ref } from "vue";
 import type { CachedNote, NoteMeta, NoteResponse, PendingOp, RenameResponse } from "../types";
 import { t } from "../i18n";
-import { normalizeCollection, normalizeTs, splitNoteKey } from "./notesModel";
-import { notePathApi, renameNotePathApi, starNotePathApi } from "./notesApi";
+import { newerTs, normalizeCollection, normalizeTs, splitNoteKey, toMeta } from "./notesModel";
+import { editHeaders, notePathApi, renameNotePathApi, starNotePathApi } from "./notesApi";
 
 interface NotesSyncDeps {
   selectedKey: Ref<string>;
@@ -104,100 +104,60 @@ export function createNotesSync(deps: NotesSyncDeps) {
     });
   };
 
+  const applyWriteResult = async (sent: CachedNote, saved: CachedNote | null) => {
+    await deps.flushPendingWrites();
+    await deps.queueWrite(async () => {
+      const current = await deps.getCachedNote(sent.key);
+      if (!current) return;
+
+      const laterEdit = deps.tsMs(current.updatedAt) > deps.tsMs(sent.updatedAt);
+      if (laterEdit && (!current.dirty || !saved)) return;
+
+      const result =
+        laterEdit && saved && deps.tsMs(current.updatedAt) > deps.tsMs(saved.updatedAt)
+          ? { ...saved, content: current.content, updatedAt: current.updatedAt, dirty: true }
+          : saved;
+      if (result?.key !== sent.key) await deps.deleteCachedNote(sent.key);
+      if (result) await deps.putCachedNote(result);
+
+      if (deps.selectedKey.value === sent.key) {
+        const typing =
+          deps.dirty.value && deps.tsMs(deps.currentUpdatedAt.value) > deps.tsMs(current.updatedAt);
+        if (typing) return;
+        deps.selectedKey.value = result?.key ?? "";
+        deps.currentContent.value = result?.content ?? "";
+        deps.currentUpdatedAt.value = result?.updatedAt ?? null;
+        deps.dirty.value = Boolean(result?.dirty);
+      }
+
+      const meta = deps.notes.value.find((note) => note.key === sent.key);
+      if (result && meta) Object.assign(meta, toMeta(result));
+    });
+    if (saved?.key !== sent.key || saved.content !== sent.content) {
+      await deps.refreshStateFromCache();
+    }
+  };
+
   const pushDirtyNote = async (key: string) => {
     const local = await deps.getCachedNote(key);
-    if (!local || !local.dirty) return;
+    if (!local?.dirty) return;
+    const pending = await deps.getPendingOps();
+    if (pending.some((op) => op.type === "rename" && op.newKey === key)) return;
 
-    const localTitle = local.title || splitNoteKey(local.key).title;
-    const localCollection = local.collection || splitNoteKey(local.key).collection;
-
-    let res: Response;
-
-    if (local.existsOnServer === false) {
-      res = await deps.apiFetch("/client-api/notes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: localTitle,
-          collection: localCollection,
-          content: local.content,
-        }),
-      });
-    } else {
-      try {
-        res = await deps.apiFetch(notePathApi(localTitle, localCollection), {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: local.content }),
-        });
-      } catch (err: unknown) {
-        if (!deps.isNotFoundError(err)) throw err;
-
-        // Note doesn't exist on server — create it instead of discarding.
-        res = await deps.apiFetch("/client-api/notes", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: localTitle,
-            collection: localCollection,
-            content: local.content,
-          }),
-        });
-      }
-    }
-
-    const saved = normalizeServerNote((await res.json()) as NoteResponse);
+    const { title, collection, content, updatedAt } = local;
+    const create = local.existsOnServer === false;
+    const res = await deps.apiFetch(create ? "/client-api/notes" : notePathApi(title, collection), {
+      method: create ? "POST" : "PUT",
+      headers: editHeaders(updatedAt),
+      body: JSON.stringify(create ? { title, collection, content } : { content }),
+    });
     deps.resetWsFailuresAndReconnect();
 
-    const originalKey = local.key;
-    const savedKey = saved.key;
-    const current = await deps.getCachedNote(originalKey);
-    const isActiveOriginal = deps.selectedKey.value === originalKey;
-    const activeMemoryDiffers = isActiveOriginal && deps.currentContent.value !== saved.content;
-    const currentContentSnapshot = current?.content ?? local.content;
-
-    const stillDirty = activeMemoryDiffers || currentContentSnapshot !== saved.content;
-    const chosenContent = stillDirty
-      ? activeMemoryDiffers
-        ? deps.currentContent.value
-        : currentContentSnapshot
-      : saved.content;
-    const chosenUpdatedAt = stillDirty
-      ? deps.normalizeTs(current?.updatedAt ?? local.updatedAt)
-      : deps.normalizeTs(saved.updatedAt);
-
-    await deps.queueWrite(async () => {
-      if (savedKey !== originalKey) {
-        await deps.deleteCachedNote(originalKey);
-      }
-
-      await deps.putCachedNote({
-        ...saved,
-        content: chosenContent,
-        updatedAt: chosenUpdatedAt,
-        dirty: stillDirty,
-        starred: Boolean(saved.starred),
-      });
-    });
-
-    if (isActiveOriginal) {
-      deps.selectedKey.value = savedKey;
-      deps.currentUpdatedAt.value = chosenUpdatedAt;
-      deps.dirty.value = stillDirty;
-    }
-
-    const selectedMeta = deps.notes.value.find((n) => n.key === savedKey || n.key === originalKey);
-    if (selectedMeta) {
-      selectedMeta.key = savedKey;
-      selectedMeta.title = saved.title;
-      selectedMeta.collection = saved.collection;
-      selectedMeta.updatedAt = chosenUpdatedAt;
-      selectedMeta.dirty = stillDirty;
-      selectedMeta.starred = Boolean(saved.starred);
-    }
-
-    if (savedKey !== originalKey) {
-      await mutatePendingOps((ops) => deps.retargetPendingKey(ops, originalKey, savedKey));
+    const saved =
+      res.status === 204 ? null : normalizeServerNote((await res.json()) as NoteResponse);
+    await applyWriteResult(local, saved);
+    if (saved && saved.key !== key) {
+      await mutatePendingOps((ops) => deps.retargetPendingKey(ops, key, saved.key));
     }
   };
 
@@ -213,9 +173,16 @@ export function createNotesSync(deps: NotesSyncDeps) {
       if (!op) return;
 
       if (op.type === "delete") {
+        if (!op.editedAt) {
+          await removePendingOp(op);
+          continue;
+        }
         const { title, collection } = splitNoteKey(op.key);
         try {
-          await deps.apiFetch(notePathApi(title, collection), { method: "DELETE" });
+          await deps.apiFetch(notePathApi(title, collection), {
+            method: "DELETE",
+            headers: editHeaders(op.editedAt),
+          });
         } catch (err: unknown) {
           if (!deps.isNotFoundError(err)) throw err;
         }
@@ -243,31 +210,48 @@ export function createNotesSync(deps: NotesSyncDeps) {
       const oldRef = splitNoteKey(op.oldKey);
       const newRef = splitNoteKey(op.newKey);
 
+      await deps.flushPendingWrites();
+      const local = await deps.getCachedNote(op.newKey);
+      const editedAt = local?.dirty ? newerTs(local.updatedAt, op.editedAt) : op.editedAt;
+      if (!editedAt) {
+        if (local) await applyWriteResult(local, null);
+        await removePendingOp(op);
+        continue;
+      }
       let res: Response;
       try {
         res = await deps.apiFetch(renameNotePathApi(oldRef.title, oldRef.collection), {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ newTitle: newRef.title, newCollection: newRef.collection }),
+          headers: editHeaders(editedAt),
+          body: JSON.stringify({
+            newTitle: newRef.title,
+            newCollection: newRef.collection,
+            content: local?.dirty ? local.content : undefined,
+          }),
         });
       } catch (err: unknown) {
         if (!deps.isNotFoundError(err)) throw err;
 
-        const localMissingRename = await deps.getCachedNote(op.newKey);
-        if (localMissingRename) {
-          await deps.queueWrite(async () => {
-            await deps.putCachedNote({
-              ...localMissingRename,
-              dirty: true,
-              existsOnServer: false,
-            });
+        await deps.queueWrite(async () => {
+          const latest = await deps.getCachedNote(op.newKey);
+          if (!latest) return;
+          await deps.putCachedNote({
+            ...latest,
+            updatedAt: newerTs(latest.updatedAt, editedAt),
+            dirty: true,
+            existsOnServer: false,
           });
-        }
-
+        });
         await removePendingOp(op);
         continue;
       }
       deps.resetWsFailuresAndReconnect();
+
+      if (res.status === 204) {
+        if (local) await applyWriteResult(local, null);
+        await removePendingOp(op);
+        continue;
+      }
 
       const payload = normalizeServerNote((await res.json()) as RenameResponse);
       const serverKey = payload.key;
@@ -288,40 +272,13 @@ export function createNotesSync(deps: NotesSyncDeps) {
           const next = ops.filter(
             (candidate) => !(candidate.type === "rename" && candidate.oldKey === op.oldKey),
           );
-          next.unshift({ type: "rename", oldKey: serverKey, newKey: desiredKey });
+          next.unshift({ ...queuedRename, oldKey: serverKey });
           return next;
         });
         continue;
       }
 
-      const renamedLocal = await deps.getCachedNote(op.newKey);
-      if (renamedLocal) {
-        if (serverKey !== op.newKey) {
-          await deps.queueWrite(async () => {
-            await deps.deleteCachedNote(op.newKey);
-            await deps.putCachedNote({
-              ...renamedLocal,
-              key: serverKey,
-              title: payload.title,
-              collection: payload.collection,
-              existsOnServer: true,
-              dirty: Boolean(renamedLocal.dirty),
-            });
-          });
-          if (deps.selectedKey.value === op.newKey) {
-            deps.selectedKey.value = serverKey;
-          }
-        } else {
-          await deps.queueWrite(async () => {
-            await deps.putCachedNote({
-              ...renamedLocal,
-              title: payload.title,
-              collection: payload.collection,
-              existsOnServer: true,
-            });
-          });
-        }
-      }
+      if (local) await applyWriteResult(local, payload);
 
       await mutatePendingOps((ops) => {
         const idx = ops.findIndex((candidate) => deps.samePendingOp(candidate, op));
@@ -347,27 +304,32 @@ export function createNotesSync(deps: NotesSyncDeps) {
   };
 
   const saveCurrent = async () => {
-    if (stopped || !deps.selectedKey.value) return;
+    if (stopped || !deps.selectedKey.value || !deps.currentUpdatedAt.value || !deps.dirty.value)
+      return;
 
     const keyAtStart = deps.selectedKey.value;
     const contentAtStart = deps.currentContent.value;
-    const updatedAtStart = deps.currentUpdatedAt.value || new Date().toISOString();
+    const updatedAtStart = deps.currentUpdatedAt.value;
     const metaAtStart = deps.notes.value.find((note) => note.key === keyAtStart);
 
     const task = (async () => {
       await deps.flushPendingWrites();
       const existing = await deps.getCachedNote(keyAtStart);
-      if (!existing?.dirty) {
+      if (
+        !existing &&
+        deps.selectedKey.value === keyAtStart &&
+        deps.dirty.value &&
+        deps.currentUpdatedAt.value === updatedAtStart
+      ) {
         const fallback = splitNoteKey(keyAtStart);
         await deps.putCachedNote({
           key: keyAtStart,
-          title: existing?.title || metaAtStart?.title || fallback.title,
-          collection: existing?.collection || metaAtStart?.collection || fallback.collection,
+          title: metaAtStart?.title || fallback.title,
+          collection: metaAtStart?.collection || fallback.collection,
           content: contentAtStart,
           updatedAt: updatedAtStart,
           dirty: true,
-          starred: existing?.starred ?? metaAtStart?.starred,
-          existsOnServer: existing?.existsOnServer,
+          starred: metaAtStart?.starred,
         });
       }
 
@@ -479,6 +441,8 @@ export function createNotesSync(deps: NotesSyncDeps) {
           const serverNote = normalizeServerNote((await noteRes.json()) as NoteResponse);
           const latestLocal = await deps.getCachedNote(serverMeta.key);
           if (latestLocal?.dirty || deps.isActiveNoteLocallyDirty(serverMeta.key)) continue;
+          if (latestLocal && deps.tsMs(latestLocal.updatedAt) > deps.tsMs(serverNote.updatedAt))
+            continue;
 
           await deps.putCachedNote({
             ...serverNote,

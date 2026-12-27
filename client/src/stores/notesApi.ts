@@ -10,6 +10,10 @@ function makeClientOrigin(): string {
 
 export const clientOrigin = makeClientOrigin();
 
+export function editHeaders(editedAt: string) {
+  return { "Content-Type": "application/json", "X-Kladde-Edited-At": editedAt };
+}
+
 export class ApiError extends Error {
   status: number;
 

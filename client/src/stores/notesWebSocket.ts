@@ -1,6 +1,6 @@
 import type { Ref } from "vue";
 import type { CachedNote, NoteResponse } from "../types";
-import { normalizeCollection } from "./notesModel";
+import { normalizeCollection, tsMs } from "./notesModel";
 import { notePathApi } from "./notesApi";
 import { emitUnauthorizedEvent, isUnauthorizedError } from "./notesErrors";
 
@@ -111,6 +111,7 @@ export function createNotesWebSocket(deps: NotesWebSocketDeps) {
         const local = await deps.getCachedNote(key);
         if (generation !== deps.getSessionGeneration()) return;
         if (local?.dirty || deps.isActiveNoteLocallyDirty(key)) return;
+        if (local && tsMs(local.updatedAt) > tsMs(serverNote.updatedAt)) return;
 
         if (serverNote.key !== key) {
           await deps.deleteCachedNote(key);

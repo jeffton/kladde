@@ -1,5 +1,12 @@
 import type { CachedNote, NoteMeta, PendingOp } from "../types";
 
+let lastEditMs = 0;
+
+export function editTimestamp(): string {
+  lastEditMs = Math.max(Date.now(), lastEditMs + 1);
+  return new Date(lastEditMs).toISOString();
+}
+
 export function normalizeTs(value?: string | null): string {
   if (!value) return "";
   const ms = Date.parse(value);
@@ -64,8 +71,9 @@ export function isServerBacked(note?: CachedNote | null): boolean {
 export function samePendingOp(a: PendingOp, b: PendingOp): boolean {
   if (a.type !== b.type) return false;
   if (a.type === "rename" && b.type === "rename")
-    return a.oldKey === b.oldKey && a.newKey === b.newKey;
-  if (a.type === "delete" && b.type === "delete") return a.key === b.key;
+    return a.oldKey === b.oldKey && a.newKey === b.newKey && a.editedAt === b.editedAt;
+  if (a.type === "delete" && b.type === "delete")
+    return a.key === b.key && a.editedAt === b.editedAt;
   if (a.type === "star" && b.type === "star") return a.key === b.key && a.starred === b.starred;
   return false;
 }

@@ -1,5 +1,6 @@
 import type { Ref } from "vue";
 import type { CachedNote, NoteMeta } from "../types";
+import { editTimestamp } from "./notesModel";
 
 interface NotesPersistDeps {
   selectedKey: Ref<string>;
@@ -72,7 +73,7 @@ export function createNotesPersist(deps: NotesPersistDeps) {
   const setCurrentContent = async (content: string) => {
     deps.currentContent.value = content;
     deps.dirty.value = true;
-    const nowIso = new Date().toISOString();
+    const nowIso = editTimestamp();
     deps.currentUpdatedAt.value = nowIso;
     deps.contentVersion.value += 1;
 

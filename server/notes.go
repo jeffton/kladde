@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -259,6 +260,10 @@ func saveStars(notesDir string, stars map[string]bool) error {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicAt(path, data, perm, time.Time{})
+}
+
+func writeFileAtomicAt(path string, data []byte, perm os.FileMode, at time.Time) error {
 	dir := filepath.Dir(path)
 	tmpFile, err := os.CreateTemp(dir, ".kladde-*.tmp")
 	if err != nil {
@@ -276,6 +281,13 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 
+	if !at.IsZero() {
+		if err := os.Chtimes(tmpPath, at, at); err != nil {
+			_ = tmpFile.Close()
+			cleanup()
+			return err
+		}
+	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
 		cleanup()
@@ -306,83 +318,89 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func (s *Server) createNote(notesDir, title, collection, content string) (*Note, error) {
-	if err := validateTitle(title); err != nil {
-		return nil, err
-	}
-	if err := validateCollection(collection); err != nil {
-		return nil, err
-	}
+func (s *Server) createNoteAt(dir, title, collection, content string, at time.Time) (*Note, error) {
+	s.notesMu.Lock()
+	defer s.notesMu.Unlock()
+	return s.createNoteLocked(dir, title, collection, content, at)
+}
 
-	baseTitle := title
-	finalTitle := baseTitle
-	for n := 2; ; n++ {
-		path, err := s.notePath(notesDir, finalTitle, collection)
+func (s *Server) createNoteLocked(dir, title, collection, content string, at time.Time) (*Note, error) {
+	for n := 1; ; n++ {
+		name := title
+		if n > 1 {
+			name = fmt.Sprintf("%s (%d)", title, n)
+		}
+		path, err := s.notePath(dir, name, collection)
 		if err != nil {
 			return nil, err
 		}
-
-		if info, err := os.Lstat(path); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, errors.New("symlink notes are not allowed")
-			}
-			finalTitle = fmt.Sprintf("%s (%d)", baseTitle, n)
-			continue
-		} else if errors.Is(err, fs.ErrNotExist) {
-			break
-		} else {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			note, _, err := s.saveNoteLocked(dir, name, collection, content, at)
+			return note, err
+		}
+		if err != nil {
 			return nil, err
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("symlink notes are not allowed")
+		}
+		if at.Equal(info.ModTime()) {
+			existing, err := s.getNote(dir, name, collection)
+			if err != nil || existing.Content == content {
+				return existing, err
+			}
+		}
 	}
-
-	note, _, err := s.saveNote(notesDir, finalTitle, collection, content)
-	if err != nil {
-		return nil, err
-	}
-	return note, nil
 }
 
-func (s *Server) saveNote(notesDir, title, collection, content string) (*Note, string, error) {
+func (s *Server) saveNoteAt(dir, title, collection, content string, at time.Time) (*Note, string, error) {
 	s.notesMu.Lock()
 	defer s.notesMu.Unlock()
-	return s.saveNoteLocked(notesDir, title, collection, content)
+	return s.saveNoteLocked(dir, title, collection, content, at)
 }
 
-func (s *Server) saveNoteLocked(notesDir, title, collection, content string) (*Note, string, error) {
-	path, err := s.notePath(notesDir, title, collection)
+func (s *Server) saveNoteLocked(dir, title, collection, content string, at time.Time) (*Note, string, error) {
+	path, err := s.notePath(dir, title, collection)
 	if err != nil {
 		return nil, "", err
 	}
-	stars, err := loadStars(notesDir)
-	if err != nil {
+	if err := rejectSymlinkIfExists(path); err != nil {
 		return nil, "", err
+	}
+	key := noteStorageKey(title, collection)
+	action := "updated"
+	info, err := os.Stat(path)
+	var removed deletions
+	if errors.Is(err, fs.ErrNotExist) {
+		action = "created"
+		removed, err = loadDeletions(dir)
+		if err != nil {
+			return nil, "", err
+		}
+		if !at.After(removed[key]) {
+			return nil, "", nil
+		}
+	} else if err != nil {
+		return nil, "", err
+	} else if !at.After(info.ModTime()) {
+		current, err := s.getNote(dir, title, collection)
+		return current, "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o775); err != nil {
 		return nil, "", err
 	}
-
-	action := "created"
-	if _, err := os.Stat(path); err == nil {
-		action = "updated"
-	}
-	if err := writeFileAtomic(path, []byte(content), 0o664); err != nil {
+	if err := writeFileAtomicAt(path, []byte(content), 0o664, at); err != nil {
 		return nil, "", err
 	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, "", err
+	if _, ok := removed[key]; ok {
+		delete(removed, key)
+		if err := removed.save(dir); err != nil {
+			return nil, "", err
+		}
 	}
-
-	key := noteStorageKey(title, collection)
-	return &Note{
-		Key:        key,
-		Title:      title,
-		Collection: collection,
-		Content:    content,
-		UpdatedAt:  info.ModTime(),
-		Starred:    stars[key],
-	}, action, nil
+	note, err := s.getNote(dir, title, collection)
+	return note, action, err
 }
 
 func removeCollectionDirIfEmpty(notesDir, collection string) {
@@ -398,123 +416,128 @@ func removeCollectionDirIfEmpty(notesDir, collection string) {
 	_ = os.Remove(dir)
 }
 
-func (s *Server) deleteNote(notesDir, title, collection string) error {
+func (s *Server) deleteNoteAt(dir, title, collection string, at time.Time, queued bool) (bool, error) {
 	s.notesMu.Lock()
 	defer s.notesMu.Unlock()
-
-	path, err := s.notePath(notesDir, title, collection)
+	path, err := s.notePath(dir, title, collection)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := rejectSymlink(path); err != nil {
-		return err
+	info, err := os.Lstat(path)
+	if err != nil && (!queued || !errors.Is(err, fs.ErrNotExist)) {
+		return false, err
 	}
-	stars, err := loadStars(notesDir)
+	if info != nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, errors.New("symlink notes are not allowed")
+		}
+		if !at.After(info.ModTime()) {
+			return false, nil
+		}
+	}
+	key := noteStorageKey(title, collection)
+	removed, err := loadDeletions(dir)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if info == nil && !at.After(removed[key]) {
+		return false, nil
+	}
+	removed[key] = at
+	if err := removed.save(dir); err != nil {
+		return false, err
+	}
+	if info == nil {
+		return false, nil
+	}
+	stars, err := loadStars(dir)
+	if err != nil {
+		return false, err
 	}
 	if err := os.Remove(path); err != nil {
-		return err
+		return false, err
 	}
-
-	key := noteStorageKey(title, collection)
 	if stars[key] {
 		delete(stars, key)
-		if err := saveStars(notesDir, stars); err != nil {
-			return err
+		if err := saveStars(dir, stars); err != nil {
+			return false, err
 		}
 	}
-
-	removeCollectionDirIfEmpty(notesDir, collection)
-
-	d, err := os.Open(notesDir)
-	if err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-
-	return nil
+	removeCollectionDirIfEmpty(dir, collection)
+	return true, nil
 }
 
-func (s *Server) renameNote(notesDir, oldTitle, oldCollection, newTitle, newCollection string) (*Note, error) {
+func (s *Server) renameNoteAt(dir, title, collection, newTitle, newCollection string, content *string, at time.Time) (*Note, error) {
 	s.notesMu.Lock()
 	defer s.notesMu.Unlock()
 
-	if err := validateTitle(newTitle); err != nil {
-		return nil, err
-	}
-	if err := validateCollection(newCollection); err != nil {
-		return nil, err
-	}
-
-	oldPath, err := s.notePath(notesDir, oldTitle, oldCollection)
-	if err != nil {
-		return nil, err
-	}
-	if err := rejectSymlink(oldPath); err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(oldPath); err != nil {
-		return nil, err
-	}
-	stars, err := loadStars(notesDir)
-	if err != nil {
-		return nil, err
-	}
-
-	finalTitle := newTitle
-	finalCollection := newCollection
-	if oldTitle != newTitle || oldCollection != newCollection {
-		baseTitle := newTitle
-		for n := 2; ; n++ {
-			newPath, err := s.notePath(notesDir, finalTitle, finalCollection)
-			if err != nil {
-				return nil, err
-			}
-			if err := os.MkdirAll(filepath.Dir(newPath), 0o775); err != nil {
-				return nil, err
-			}
-
-			if info, err := os.Lstat(newPath); err == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					return nil, errors.New("symlink notes are not allowed")
-				}
-				finalTitle = fmt.Sprintf("%s (%d)", baseTitle, n)
-				continue
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
-			}
-
-			if err := os.Rename(oldPath, newPath); err != nil {
-				if errors.Is(err, fs.ErrExist) {
-					finalTitle = fmt.Sprintf("%s (%d)", baseTitle, n)
-					continue
-				}
-				return nil, err
-			}
-			break
+	oldKey := noteStorageKey(title, collection)
+	note, err := s.getNote(dir, title, collection)
+	if errors.Is(err, fs.ErrNotExist) {
+		removed, loadErr := loadDeletions(dir)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !at.After(removed[oldKey]) {
+			return nil, nil
 		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	if !at.After(note.UpdatedAt) {
+		return note, nil
+	}
+	if content != nil {
+		note.Content = *content
+	}
+	if oldKey == noteStorageKey(newTitle, newCollection) {
+		saved, _, err := s.saveNoteLocked(dir, title, collection, note.Content, at)
+		return saved, err
+	}
+	oldPath, err := s.notePath(dir, title, collection)
+	if err != nil {
+		return nil, err
+	}
+	dest, err := s.createNoteLocked(dir, newTitle, newCollection, note.Content, at)
+	if err != nil {
+		return nil, err
+	}
+	if dest == nil {
+		if content == nil {
+			return note, nil
+		}
+		saved, _, err := s.saveNoteLocked(dir, title, collection, *content, at)
+		return saved, err
+	}
 
-	oldKey := noteStorageKey(oldTitle, oldCollection)
-	newKey := noteStorageKey(finalTitle, finalCollection)
-	if stars[oldKey] {
-		delete(stars, oldKey)
-		stars[newKey] = true
-		if err := saveStars(notesDir, stars); err != nil {
+	removed, err := loadDeletions(dir)
+	if err != nil {
+		return nil, err
+	}
+	removed[oldKey] = at
+	if err := removed.save(dir); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(oldPath); err != nil {
+		return nil, err
+	}
+	if note.Starred {
+		stars, err := loadStars(dir)
+		if err != nil {
 			return nil, err
 		}
+		delete(stars, oldKey)
+		stars[dest.Key] = true
+		if err := saveStars(dir, stars); err != nil {
+			return nil, err
+		}
+		dest.Starred = true
 	}
-
-	if oldCollection != finalCollection {
-		removeCollectionDirIfEmpty(notesDir, oldCollection)
+	if collection != newCollection {
+		removeCollectionDirIfEmpty(dir, collection)
 	}
-
-	note, err := s.getNote(notesDir, finalTitle, finalCollection)
-	if err != nil {
-		return nil, err
-	}
-	return note, nil
+	return dest, nil
 }
 
 func (s *Server) notePath(notesDir, title, collection string) (string, error) {

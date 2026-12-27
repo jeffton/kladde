@@ -514,12 +514,24 @@ func (s *Server) handleSharedNoteAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		note, action, err := s.saveNote(userDir, title, collection, payload.Content)
+		at, ok := editTime(w, r)
+		if !ok {
+			return
+		}
+		note, action, err := s.saveNoteAt(userDir, title, collection, payload.Content, at)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 
+		if note == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if action == "" {
+			writeSharedNote(http.StatusOK, note, record.Mode)
+			return
+		}
 		s.broadcastNoteChange(username, NoteChangeEvent{
 			Type:       "note_changed",
 			Key:        note.Key,

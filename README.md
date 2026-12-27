@@ -226,7 +226,15 @@ curl -X PUT \
 
 Add `?page=0` to the note list or a note request for compact JSON: `rows`, `offset`, `count`, `pages` and `revision`. Pages are zero-based. The index lists `[href, title, collection, starred, updatedAt]` in web order. Compare the index revision across pages for a consistent snapshot; use the timestamp to refresh changed notes. Note rows are Markdown lines split on LF.
 
-PATCH accepts `{"find":"old","replace":"new"}`. Add a one-based `line` for whole-line matches: the line number selects between identical lines. Missing or ambiguous matches return 409. Clients without PATCH can send the same request as POST. Use `?return=minimal` for a short JSON acknowledgement.
+PUT accepts Markdown or `Content-Type: application/json` with `{"content":"…"}`. For clients that cannot preserve arbitrary UTF-8 through JSON, `?page=0&encoding=base64` encodes each line separately and PUT accepts `{"contentBase64":"…"}` for the whole note. JSON PUT with `?return=minimal` replies with `{"saved":true}` for a write or `{"saved":false}` to refresh from the server.
+
+### Edit times
+
+The latest **edit** wins for the entire note, not the last upload. Send `X-Kladde-Edited-At: 2026-01-05T13:14:15.250Z` (RFC 3339) on writes, moves and deletions. Capture it at the action and reuse it across retries. The web app requires this header on its queued edits. Direct, synchronous API requests without a timestamp use server time.
+
+The stored version wins ties. The server caps future times at receipt. Device clocks must agree: the watch reads UTC seconds and orders successive taps within a second locally. A delayed older save returns the current note, or 204 when a more recent deletion wins. A newer edit to a missing path can recreate it. Moves retire the old path and stamp the destination; explicitly creating a different note with an occupied title keeps both via a numbered suffix. Stars are separate metadata.
+
+File modification times are the edit clocks. The service records deleted paths in each user's hidden `.deleted.json`; direct filesystem moves and deletions rely on the running file watcher. Touch a locally moved file to give it the move time. Restore timestamps and deletion records together: Git alone does not preserve file modification times.
 
 ## Deploy (production)
 

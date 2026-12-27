@@ -127,7 +127,7 @@ func (s *Server) startFileWatcher() error {
 					continue
 				}
 
-				if base == ".stars.json" {
+				if base == ".stars.json" || base == ".deleted.json" {
 					s.triggerGitBackup("filesystem change")
 					continue
 				}
@@ -145,6 +145,11 @@ func (s *Server) startFileWatcher() error {
 					action = "deleted"
 				case event.Op&fsnotify.Create != 0:
 					action = "created"
+				}
+				if action != "updated" {
+					if err := s.observePath(notePath, key, s.userNotesDir(username), time.Now().UTC()); err != nil {
+						log.Printf("record external note change: %v", err)
+					}
 				}
 
 				debounceKey := username + ":" + notePath

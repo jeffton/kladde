@@ -221,7 +221,7 @@ func TestAgentAPIMoveRenamesAndMovesCollection(t *testing.T) {
 	}
 }
 
-func TestAgentPagedEdit(t *testing.T) {
+func TestAgentPagedReadAndWholeNoteSync(t *testing.T) {
 	s, token, user := makeAgentTestServer(t, false)
 	dir := s.userNotesDir(user)
 	prefix := strings.Repeat("Læs mere her.\r\n", 700)
@@ -229,39 +229,50 @@ func TestAgentPagedEdit(t *testing.T) {
 	if _, _, err := s.saveNote(dir, "Plan", "", prefix+line+line); err != nil {
 		t.Fatal(err)
 	}
-	request := func(method, body string, want int) string {
-		t.Helper()
-		w := httptest.NewRecorder()
-		s.handleAgentNoteByPath(w, authRequest(method, "/api/notes/Plan?page=1", token, body))
-		if w.Code != want {
-			t.Fatalf("status %d, want %d", w.Code, want)
-		}
-		return w.Body.String()
-	}
+	w := httptest.NewRecorder()
+	s.handleAgentNoteByPath(w, authRequest(http.MethodGet, "/api/notes/Plan?page=1", token, ""))
 	var page struct {
 		Rows     []string
 		Offset   int
 		Revision string
 	}
-	if err := json.Unmarshal([]byte(request("GET", "", 200)), &page); err != nil {
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
 	if page.Offset == 0 || page.Revision == "" || page.Rows[701-page.Offset]+"\n" != line {
 		t.Fatal("missing second occurrence")
 	}
-	patch := `{"find":"- [ ] Test 🛒\r","replace":"- [x] Test 🛒\r","line":702}`
-	request("PATCH", strings.Replace(patch, "702", "700", 1), 409)
-	request("POST", patch, 200)
-	request("POST", patch, 200)
-	request("POST", strings.Replace(patch, "702", "700", 1), 409)
-	request("POST", `{"find":"- [ ] Test","replace":"- [x] Test","line":701}`, 409)
-	saved, err := s.getNote(dir, "Plan", "")
-	if err != nil {
-		t.Fatal(err)
+
+	route := noteRoute{username: user, dir: dir, title: "Plan"}
+	save := func(content string, watch bool) {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"content": content})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		if watch {
+			req := authRequest(http.MethodPut, "/api/notes/Plan?return=minimal", token, string(body))
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+			s.handleAgentNoteByPath(rec, req)
+			if strings.TrimSpace(rec.Body.String()) != `{"saved":true}` {
+				t.Fatalf("unexpected acknowledgement %q", rec.Body.String())
+			}
+		} else {
+			req := httptest.NewRequest(http.MethodPut, "/client-api/notes/Plan", strings.NewReader(string(body)))
+			s.handleNoteContent(rec, req, route)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("save failed: %d", rec.Code)
+		}
+		note, err := s.getNote(dir, "Plan", "")
+		if err != nil || note.Content != content {
+			t.Fatalf("latest whole-note save did not win: %v", err)
+		}
 	}
-	if saved.Content != prefix+line+"- [x] Test 🛒\r\n" {
-		t.Fatal("unexpected changes outside selected match")
-	}
+	save("# Web\n- [ ] Ny tekst", false)
+	save(prefix+line+"- [x] Test 🛒\r\n", true)
+	save("- [ ] Web igen", false)
 }
 
 func TestAgentAPIDeleteRevokesShares(t *testing.T) {
@@ -350,13 +361,16 @@ func TestAgentAPIReadOnlyKeyBlocksWrites(t *testing.T) {
 		t.Fatalf("expected PUT 403 for readonly key, got %d body=%s", putW.Code, putW.Body.String())
 	}
 
-	for _, method := range []string{http.MethodPatch, http.MethodPost} {
-		patchReq := authRequest(method, "/api/notes/Plan", token, `{"find":"før","replace":"efter"}`)
-		patchReq.Header.Set("Content-Type", "application/json")
-		patchW := httptest.NewRecorder()
-		s.handleAgentNoteByPath(patchW, patchReq)
-		if patchW.Code != http.StatusForbidden {
-			t.Fatalf("expected %s 403 for readonly key, got %d body=%s", method, patchW.Code, patchW.Body.String())
+	for method, body := range map[string]string{
+		http.MethodPatch: `{"find":"før","replace":"efter"}`,
+		http.MethodPut:   `{"content":"efter"}`,
+	} {
+		req := authRequest(method, "/api/notes/Plan", token, body)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.handleAgentNoteByPath(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %s 403 for readonly key, got %d body=%s", method, rec.Code, rec.Body.String())
 		}
 	}
 
