@@ -224,6 +224,16 @@ curl -X PUT \
   http://127.0.0.1:8080/api/move
 ```
 
+### Checklist clients
+
+Use `addapikey --checklist` instead of `--readonly` for a device that reads notes and checks tasks. This key works only at `POST /api/checklist` with the same bearer header and a JSON body. Agent keys are not accepted here.
+
+- `{}`: rows of `[id, title, collection, starred]`, pinned first, newest first within each group.
+- `{"id":"…"}`: a content version and rows of `[kind, text, position]`. Only `todo` and `done` rows are editable.
+- `{"id":"…","version":"…","position":42,"checked":true}`: set a checkbox and receive the new version. A stale version returns 409. Reload before asking the user to check again.
+
+Read responses include `count`, `offset` and `pages`. To read more, pass the zero-based `page` and, for a note, the returned `version`. IDs, versions and positions are server-issued values.
+
 ## Deploy (production)
 
 Deploy the client and server together from the repository root:

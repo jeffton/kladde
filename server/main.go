@@ -92,6 +92,7 @@ func main() {
 	mux.HandleFunc("/client-api/share/", s.handleSharedNoteAPI)
 
 	mux.HandleFunc("/api", s.handleAgentAPI)
+	mux.HandleFunc("POST /api/checklist", s.handleChecklist)
 	mux.HandleFunc("/api/notes", s.handleAgentNotes)
 	mux.HandleFunc("/api/notes/", s.handleAgentNoteByPath)
 	mux.HandleFunc("/api/move", s.handleAgentMove)

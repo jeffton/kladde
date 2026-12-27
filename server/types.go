@@ -47,6 +47,7 @@ type APIKeyRecord struct {
 	Username     string `json:"username"`
 	PasswordHash string `json:"passwordHash"`
 	ReadOnly     bool   `json:"readOnly"`
+	Checklist    bool   `json:"checklist,omitempty"`
 }
 
 type APIPrincipal struct {
@@ -111,7 +112,7 @@ type Server struct {
 	sharesFile   string
 	shares       map[string]ShareRecord
 	sharesMu     sync.RWMutex
-	starsMu      sync.Mutex
+	notesMu      sync.Mutex
 	sessionsFile string
 	sessions     map[string]Session
 	sessionsMu   sync.RWMutex

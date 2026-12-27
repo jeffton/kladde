@@ -224,8 +224,8 @@ func loadStars(notesDir string) (map[string]bool, error) {
 }
 
 func (s *Server) setNoteStarred(notesDir, key string, starred bool) error {
-	s.starsMu.Lock()
-	defer s.starsMu.Unlock()
+	s.notesMu.Lock()
+	defer s.notesMu.Unlock()
 
 	stars, err := loadStars(notesDir)
 	if err != nil {
@@ -343,6 +343,12 @@ func (s *Server) createNote(notesDir, title, collection, content string) (*Note,
 }
 
 func (s *Server) saveNote(notesDir, title, collection, content string) (*Note, string, error) {
+	s.notesMu.Lock()
+	defer s.notesMu.Unlock()
+	return s.saveNoteLocked(notesDir, title, collection, content)
+}
+
+func (s *Server) saveNoteLocked(notesDir, title, collection, content string) (*Note, string, error) {
 	path, err := s.notePath(notesDir, title, collection)
 	if err != nil {
 		return nil, "", err
@@ -393,8 +399,8 @@ func removeCollectionDirIfEmpty(notesDir, collection string) {
 }
 
 func (s *Server) deleteNote(notesDir, title, collection string) error {
-	s.starsMu.Lock()
-	defer s.starsMu.Unlock()
+	s.notesMu.Lock()
+	defer s.notesMu.Unlock()
 
 	path, err := s.notePath(notesDir, title, collection)
 	if err != nil {
@@ -431,8 +437,8 @@ func (s *Server) deleteNote(notesDir, title, collection string) error {
 }
 
 func (s *Server) renameNote(notesDir, oldTitle, oldCollection, newTitle, newCollection string) (*Note, error) {
-	s.starsMu.Lock()
-	defer s.starsMu.Unlock()
+	s.notesMu.Lock()
+	defer s.notesMu.Unlock()
 
 	if err := validateTitle(newTitle); err != nil {
 		return nil, err

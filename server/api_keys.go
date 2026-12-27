@@ -19,6 +19,7 @@ func runAddAPIKey(args []string) error {
 	username := fs.String("username", "", "Username this API key should access")
 	name := fs.String("name", "", "Display name for the API key")
 	readOnly := fs.Bool("readonly", false, "Create a read-only API key")
+	checklist := fs.Bool("checklist", false, "Only allow reading checklists and changing checkboxes")
 	keysFile := fs.String("keys", "/var/data/kladde/apikeys.json", "Path to apikeys.json")
 
 	if err := fs.Parse(args); err != nil {
@@ -28,8 +29,11 @@ func runAddAPIKey(args []string) error {
 	*username = strings.TrimSpace(*username)
 	*name = strings.TrimSpace(*name)
 
+	if *checklist && *readOnly {
+		return errors.New("choose either --readonly or --checklist")
+	}
 	if *username == "" || *name == "" {
-		return errors.New("usage: kladde addapikey --username <username> --name \"Agent Name\" [--readonly] [--keys <path>]")
+		return errors.New("usage: kladde addapikey --username <username> --name \"Agent Name\" [--readonly | --checklist] [--keys <path>]")
 	}
 
 	if err := os.MkdirAll(filepath.Dir(*keysFile), 0o755); err != nil {
@@ -75,7 +79,8 @@ func runAddAPIKey(args []string) error {
 		Name:         *name,
 		Username:     *username,
 		PasswordHash: string(hash),
-		ReadOnly:     *readOnly,
+		ReadOnly:     *readOnly || *checklist,
+		Checklist:    *checklist,
 	})
 
 	if err := saveAPIKeys(*keysFile, keys); err != nil {
@@ -153,6 +158,10 @@ func readBearerToken(r *http.Request) (string, error) {
 }
 
 func (s *Server) requireAPIKey(w http.ResponseWriter, r *http.Request) (APIPrincipal, bool) {
+	return s.requireKey(w, r, false)
+}
+
+func (s *Server) requireKey(w http.ResponseWriter, r *http.Request, checklist bool) (APIPrincipal, bool) {
 	token, err := readBearerToken(r)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))
@@ -177,6 +186,10 @@ func (s *Server) requireAPIKey(w http.ResponseWriter, r *http.Request) (APIPrinc
 		}
 		if bcrypt.CompareHashAndPassword([]byte(key.PasswordHash), []byte(secret)) != nil {
 			break
+		}
+		if key.Checklist != checklist {
+			writeError(w, http.StatusForbidden, errors.New("wrong key scope"))
+			return APIPrincipal{}, false
 		}
 		return APIPrincipal{
 			KeyID:    key.ID,

@@ -245,29 +245,9 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		note, err := s.getNote(userDir, title, collection)
+		updated, status, err := s.patchNote(userDir, title, collection, payload.Find, payload.Replace)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				writeError(w, http.StatusNotFound, errors.New("note not found"))
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-
-		matchCount := strings.Count(note.Content, payload.Find)
-		if matchCount == 0 {
-			writeError(w, http.StatusConflict, errors.New("find string not found"))
-			return
-		}
-		if matchCount > 1 {
-			writeError(w, http.StatusConflict, fmt.Errorf("find string matched %d locations; expected exactly 1", matchCount))
-			return
-		}
-
-		updated := strings.Replace(note.Content, payload.Find, payload.Replace, 1)
-		if _, _, err := s.saveNote(userDir, title, collection, updated); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
+			writeError(w, status, err)
 			return
 		}
 		writeMarkdown(w, http.StatusOK, updated)
@@ -293,6 +273,30 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *Server) patchNote(dir, title, collection, find, replace string) (string, int, error) {
+	s.notesMu.Lock()
+	defer s.notesMu.Unlock()
+	note, err := s.getNote(dir, title, collection)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", http.StatusNotFound, errors.New("note not found")
+	}
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	count := strings.Count(note.Content, find)
+	if count == 0 {
+		return "", http.StatusConflict, errors.New("find string not found")
+	}
+	if count > 1 {
+		return "", http.StatusConflict, fmt.Errorf("find string matched %d locations; expected exactly 1", count)
+	}
+	updated := strings.Replace(note.Content, find, replace, 1)
+	if _, _, err := s.saveNoteLocked(dir, title, collection, updated); err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	return updated, http.StatusOK, nil
 }
 
 func (s *Server) handleAgentMove(w http.ResponseWriter, r *http.Request) {
