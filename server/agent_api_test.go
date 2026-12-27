@@ -249,9 +249,12 @@ func TestAgentPagedEdit(t *testing.T) {
 	if page.Offset == 0 || page.Revision == "" || page.Rows[701-page.Offset]+"\n" != line {
 		t.Fatal("missing second occurrence")
 	}
-	patch := `{"find":"[ ]","replace":"[x]","line":702,"revision":"` + page.Revision + `"}`
+	patch := `{"find":"- [ ] Test 🛒\r","replace":"- [x] Test 🛒\r","line":702}`
+	request("PATCH", strings.Replace(patch, "702", "700", 1), 409)
 	request("POST", patch, 200)
-	request("PATCH", strings.Replace(patch, "702", "701", 1), 409)
+	request("POST", patch, 200)
+	request("POST", strings.Replace(patch, "702", "700", 1), 409)
+	request("POST", `{"find":"- [ ] Test","replace":"- [x] Test","line":701}`, 409)
 	saved, err := s.getNote(dir, "Plan", "")
 	if err != nil {
 		t.Fatal(err)

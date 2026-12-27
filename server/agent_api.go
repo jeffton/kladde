@@ -117,7 +117,7 @@ func (s *Server) handleAgentAPI(w http.ResponseWriter, r *http.Request) {
 			"GET /api/notes":            "List all notes (JSON)",
 			"GET /api/notes/{path}":     "Read note (markdown)",
 			"PUT /api/notes/{path}":     "Write note (markdown body)",
-			"PATCH /api/notes/{path}":   "Find-and-replace (JSON: {find, replace, line?, revision?}); POST also accepted",
+			"PATCH /api/notes/{path}":   "Find-and-replace (JSON: {find, replace, line?}); POST also accepted",
 			"DELETE /api/notes/{path}":  "Delete note",
 			"PUT /api/move":             "Move/rename note (JSON: {from, to})",
 			"GET /api/search?q={query}": "Full-text search across notes (JSON)",
@@ -265,8 +265,8 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 			writeError(w, status, err)
 			return
 		}
-		if r.URL.Query().Get("return") == "revision" {
-			writeJSON(w, http.StatusOK, map[string]string{"revision": noteRevision(updated)})
+		if r.URL.Query().Get("return") == "minimal" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 			return
 		}
 		writeAgentNote(w, r, updated)
@@ -340,10 +340,41 @@ func writePage[T any](w http.ResponseWriter, r *http.Request, rows []T, revision
 }
 
 type agentPatch struct {
-	Find     string `json:"find"`
-	Replace  string `json:"replace"`
-	Line     *int   `json:"line"`
-	Revision string `json:"revision"`
+	Find    string `json:"find"`
+	Replace string `json:"replace"`
+	Line    *int   `json:"line"`
+}
+
+func (patch agentPatch) apply(text string) (string, error) {
+	if patch.Line != nil {
+		lines := strings.Split(text, "\n")
+		match, count := 0, 0
+		for i, line := range lines {
+			if line != patch.Find && line != patch.Replace {
+				continue
+			}
+			match = i
+			count++
+			if i+1 == *patch.Line {
+				count = 1
+				break
+			}
+		}
+		if count != 1 {
+			return "", errors.New("expected a single matching line")
+		}
+		lines[match] = patch.Replace
+		return strings.Join(lines, "\n"), nil
+	}
+
+	count := strings.Count(text, patch.Find)
+	if count == 0 {
+		return "", errors.New("find string not found")
+	}
+	if count > 1 {
+		return "", fmt.Errorf("find string matched %d locations; expected exactly 1", count)
+	}
+	return strings.Replace(text, patch.Find, patch.Replace, 1), nil
 }
 
 func (s *Server) patchNote(dir, title, collection string, patch agentPatch) (*Note, int, error) {
@@ -356,29 +387,12 @@ func (s *Server) patchNote(dir, title, collection string, patch agentPatch) (*No
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
-	if patch.Revision != "" && patch.Revision != noteRevision(note) {
-		return nil, http.StatusConflict, errors.New("note changed")
+	updated, err := patch.apply(note.Content)
+	if err != nil {
+		return nil, http.StatusConflict, err
 	}
-	text := note.Content
-	var lines []string
-	if patch.Line != nil {
-		lines = strings.Split(text, "\n")
-		if *patch.Line < 1 || *patch.Line > len(lines) {
-			return nil, http.StatusConflict, errors.New("line does not exist")
-		}
-		text = lines[*patch.Line-1]
-	}
-	count := strings.Count(text, patch.Find)
-	if count == 0 {
-		return nil, http.StatusConflict, errors.New("find string not found")
-	}
-	if count > 1 {
-		return nil, http.StatusConflict, fmt.Errorf("find string matched %d locations; expected exactly 1", count)
-	}
-	updated := strings.Replace(text, patch.Find, patch.Replace, 1)
-	if patch.Line != nil {
-		lines[*patch.Line-1] = updated
-		updated = strings.Join(lines, "\n")
+	if updated == note.Content {
+		return note, http.StatusOK, nil
 	}
 	saved, _, err := s.saveNoteLocked(dir, title, collection, updated)
 	if err != nil {

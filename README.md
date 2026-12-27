@@ -226,7 +226,7 @@ curl -X PUT \
 
 Add `?page=0` to the note list or a note request for compact JSON: `rows`, `offset`, `count`, `pages` and `revision`. Pages are zero-based. The index lists `[href, title, collection, starred, updatedAt]` in web order. Compare the index revision across pages for a consistent snapshot; use the timestamp to refresh changed notes. Note rows are Markdown lines split on LF.
 
-PATCH accepts `{"find":"old","replace":"new"}`. Add a one-based `line` to restrict the search to that line and a `revision` to reject stale edits. A mismatch returns 409. Clients without PATCH can send the same request as POST. Use `?return=revision` to receive only the updated revision as JSON.
+PATCH accepts `{"find":"old","replace":"new"}`. Add a one-based `line` for whole-line matches: the line number selects between identical lines. Missing or ambiguous matches return 409. Clients without PATCH can send the same request as POST. Use `?return=minimal` for a short JSON acknowledgement.
 
 ## Deploy (production)
 
