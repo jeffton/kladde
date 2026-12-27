@@ -224,9 +224,9 @@ curl -X PUT \
   http://127.0.0.1:8080/api/move
 ```
 
-Add `?page=0` to the note list or a note request for compact JSON: `rows`, `offset`, `count`, `pages` and `revision`. Pages are zero-based. The index lists `[href, title, collection, starred]` in web order. Note rows are Markdown lines split on LF.
+Add `?page=0` to the note list or a note request for compact JSON: `rows`, `offset`, `count`, `pages` and `revision`. Pages are zero-based. The index lists `[href, title, collection, starred, updatedAt]` in web order. Compare the index revision across pages for a consistent snapshot; use the timestamp to refresh changed notes. Note rows are Markdown lines split on LF.
 
-PATCH accepts `{"find":"old","replace":"new"}`. Add a one-based `line` to restrict the search to that line and a `revision` to reject stale edits. A mismatch returns 409. Clients without PATCH can send the same request as POST.
+PATCH accepts `{"find":"old","replace":"new"}`. Add a one-based `line` to restrict the search to that line and a `revision` to reject stale edits. A mismatch returns 409. Clients without PATCH can send the same request as POST. Use `?return=revision` to receive only the updated revision as JSON.
 
 ## Deploy (production)
 

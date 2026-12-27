@@ -162,11 +162,14 @@ func (s *Server) handleAgentNotes(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Has("page") {
 		sort.SliceStable(notes, func(i, j int) bool { return notes[i].Starred && !notes[j].Starred })
 		rows := make([][]any, 0, len(notes))
+		digest := sha256.New()
 		for _, n := range notes {
 			href := (&url.URL{Path: "/api/notes/" + n.Key}).EscapedPath()
-			rows = append(rows, []any{href, n.Title, n.Collection, n.Starred})
+			updated := n.UpdatedAt.UTC().Format(time.RFC3339Nano)
+			rows = append(rows, []any{href, n.Title, n.Collection, n.Starred, updated})
+			fmt.Fprintf(digest, "%s\t%t\t%s\n", href, n.Starred, updated)
 		}
-		writePage(w, r, rows, "")
+		writePage(w, r, rows, fmt.Sprintf("%x", digest.Sum(nil)))
 		return
 	}
 
@@ -260,6 +263,10 @@ func (s *Server) handleAgentNoteByPath(w http.ResponseWriter, r *http.Request) {
 		updated, status, err := s.patchNote(userDir, title, collection, payload)
 		if err != nil {
 			writeError(w, status, err)
+			return
+		}
+		if r.URL.Query().Get("return") == "revision" {
+			writeJSON(w, http.StatusOK, map[string]string{"revision": noteRevision(updated)})
 			return
 		}
 		writeAgentNote(w, r, updated)
